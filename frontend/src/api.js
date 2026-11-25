@@ -240,6 +240,12 @@ export const api = {
     if (campaignId) params.set("campaignId", campaignId);
     return request(`/admin/reports/campaign-agent-breakdown?${params.toString()}`);
   },
+  // Snapshot — any number of campaigns, sent as a comma-separated list.
+  getSnapshotReport: (startDate, endDate, campaignIds) => {
+    const params = new URLSearchParams({ startDate, endDate });
+    if (campaignIds && campaignIds.length > 0) params.set("campaignIds", campaignIds.join(","));
+    return request(`/admin/reports/snapshot?${params.toString()}`);
+  },
   // Second report type — one row per call, combining inbound+outbound.
   getRawCallsReport: (startDate, endDate, campaignId) => {
     const params = new URLSearchParams({ startDate, endDate });

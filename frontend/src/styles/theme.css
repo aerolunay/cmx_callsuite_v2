@@ -1907,3 +1907,20 @@ away from the screen at that exact moment.
     animation-duration: 2.4s;
   }
 }
+
+/* ===== Reports -> Snapshot (SnapshotPage.jsx) — one block per campaign,
+   laid out to read well in a screenshot. ===== */
+.snapshot-title-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+.snapshot-breadcrumb { color: var(--cmx-navy); text-decoration: none; }
+.snapshot-breadcrumb:hover { text-decoration: underline; }
+.reports-snapshot-link { font-size: 14px; font-weight: 600; color: var(--cmx-navy); text-decoration: none; border: 1px solid var(--cmx-border); border-radius: 6px; padding: 6px 12px; background: white; }
+.reports-snapshot-link:hover { background: var(--cmx-gray-bg); }
+.snapshot-subtitle { margin: 0 0 14px; color: #475467; font-size: 14px; }
+.snapshot-campaign { margin-bottom: 20px; }
+.snapshot-campaign-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+.snapshot-campaign-head h3 { margin: 0; }
+.snapshot-campaign-meta { color: #667085; font-size: 13px; }
+.snapshot-stats-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); margin-bottom: 18px; }
+.snapshot-section { margin-top: 6px; margin-bottom: 14px; }
+.snapshot-section h4 { margin: 0 0 10px; color: var(--cmx-navy); font-size: 15px; }
+.snapshot-total-row td { font-weight: 700; border-top: 2px solid #cbd5e1; }

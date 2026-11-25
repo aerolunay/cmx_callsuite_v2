@@ -2008,6 +2008,39 @@ router.get(
 
 /*
 ==================================================
+REPORTS — Snapshot, per explicit request
+==================================================
+GET /api/admin/reports/snapshot?startDate=yyyy-MM-dd&endDate=yyyy-MM-dd&campaignIds=A,B,C
+
+Any number of campaigns at once: per-campaign rows plus a combined
+total with Total Phone Time (hours), Inbound Answer Rate and Outbound
+Connect Rate — see statsService.getCampaignSnapshot for the
+definitions. Same role gate as the other reports; campaign access is
+re-checked server-side by resolveCampaignScopeMulti (a scoped role can
+only ask for its own campaigns).
+==================================================
+*/
+router.get(
+  "/reports/snapshot",
+  requireRoles("supervisor", "account_manager", "wfm", "admin"),
+  resolveCampaignScopeMulti,
+  async (req, res) => {
+    try {
+      const { startDate, endDate } = req.query;
+      if (!startDate || !endDate) {
+        return res.status(400).json({ success: false, message: "startDate and endDate query params are required." });
+      }
+      const snapshot = await statsService.getCampaignSnapshot({ startDate, endDate, campaignIds: req.campaignScope });
+      return res.json({ success: true, snapshot });
+    } catch (error) {
+      console.error("GET /api/admin/reports/snapshot failed:", error);
+      return res.status(500).json({ success: false, message: error.message || "Failed to load snapshot." });
+    }
+  }
+);
+
+/*
+==================================================
 GET /api/admin/reports/raw-calls?startDate=&endDate=&campaignId=optional
 ==================================================
 Second report type, per explicit request — "Raw Data for inbound and

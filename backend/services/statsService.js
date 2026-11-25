@@ -424,6 +424,10 @@ async function getCampaignAgentBreakdown({ startDate, endDate, campaignId, campa
       avgObHoldSeconds: ob.avgHoldSeconds !== null ? Math.round(ob.avgHoldSeconds) : null,
       avgIbAcwSeconds: ib.avgAcwSeconds !== null ? Math.round(ib.avgAcwSeconds) : null,
       avgObAcwSeconds: ob.avgAcwSeconds !== null ? Math.round(ob.avgAcwSeconds) : null,
+      // Total time on the phone (talk + hold, no ACW) — used by the
+      // Snapshot report (getCampaignSnapshot).
+      ibPhoneSeconds: Math.round(entry.inbound.callSeconds + entry.inbound.holdSeconds),
+      obPhoneSeconds: Math.round(entry.outbound.callSeconds + entry.outbound.holdSeconds),
     };
   }
 
@@ -1272,7 +1276,218 @@ async function getLeadsConnectTrends({ startDate, endDate, campaignIds }) {
   };
 }
 
+/*
+==================================================
+getCampaignSnapshot — Reports -> Snapshot page, per explicit request
+==================================================
+A screenshot-friendly summary for any number of campaigns, kept
+SEPARATE per campaign (never combined). For each campaign:
+  - totals: Total / Inbound / Outbound calls, AHT, hold and ACW — the
+    Aggregated report's own numbers (getCampaignAgentBreakdown), so the
+    two pages never disagree.
+  - Total Phone Time (hours) = talk + hold, inbound and outbound, from
+    the same agent_status_log segments AHT is built from. ACW isn't
+    phone time.
+  - Inbound Answer Rate = answered inbound calls (inbound_call_log) /
+    (answered + abandoned (abandoned_call_log)).
+  - Outbound Connect Rate = dials answered by a person / all dials
+    (dialer_call_log, NON_HUMAN_DISPOSITIONS) — the Leads Calling
+    Dashboard's rule, so both pages agree.
+  - Outbound / inbound disposition breakdown (count and % of that
+    direction's calls).
+  - leads: for outbound campaigns with leads, the Leads Calling
+    Dashboard's own per-campaign row (Total Leads, Remaining, Redials,
+    Contact Rate) — null for any other campaign.
+  - agents: one row per agent ON THIS CAMPAIGN — calls, phone hours,
+    AHT/hold/ACW, dials, human-answered and connect rate.
+campaignIds: an array (explicit selection), or null = every campaign
+with activity in range (admin/wfm with nothing selected). A selected
+campaign with no activity still gets a block of zeros.
+==================================================
+*/
+async function getCampaignSnapshot({ startDate, endDate, campaignIds }) {
+  if (Array.isArray(campaignIds) && campaignIds.length === 0) {
+    return { startDate, endDate, campaigns: [] };
+  }
+  const { start, end } = await getEasternRangeBoundsForServerClock(startDate, endDate);
+
+  const inList = (ids) => ids.map(() => "?").join(",");
+  const campaignFilter = (col) => (campaignIds ? `AND ${col} IN (${inList(campaignIds)})` : "");
+  const scopeParams = campaignIds || [];
+  const nonHumanPlaceholders = inList(NON_HUMAN_DISPOSITIONS);
+
+  const [breakdown, [abandonedRows], [dialRows], [outDispRows], [inDispRows], [nameRows], [agentRows], leadsCampaigns] =
+    await Promise.all([
+      getCampaignAgentBreakdown({ startDate, endDate, campaignIds }),
+      db.execute(
+        `SELECT campaign_id AS campaignId, COUNT(*) AS n
+         FROM cmx_dialer.abandoned_call_log
+         WHERE call_started_at >= ? AND call_started_at <= ? ${campaignFilter("campaign_id")}
+         GROUP BY campaign_id`,
+        [start, end, ...scopeParams]
+      ),
+      // Dials and human-answered per campaign AND agent (summed up for the
+      // campaign total below).
+      db.execute(
+        `SELECT campaign_id AS campaignId, agent_user AS agentUser, COUNT(*) AS dials,
+                SUM(CASE WHEN disposition NOT IN (${nonHumanPlaceholders}) THEN 1 ELSE 0 END) AS connected
+         FROM cmx_dialer.dialer_call_log
+         WHERE call_started_at >= ? AND call_started_at <= ? ${campaignFilter("campaign_id")}
+         GROUP BY campaign_id, agent_user`,
+        [...NON_HUMAN_DISPOSITIONS, start, end, ...scopeParams]
+      ),
+      db.execute(
+        `SELECT campaign_id AS campaignId, disposition, COUNT(*) AS n
+         FROM cmx_dialer.dialer_call_log
+         WHERE call_started_at >= ? AND call_started_at <= ? ${campaignFilter("campaign_id")}
+         GROUP BY campaign_id, disposition`,
+        [start, end, ...scopeParams]
+      ),
+      db.execute(
+        `SELECT campaign_id AS campaignId, disposition, COUNT(*) AS n
+         FROM cmx_dialer.inbound_call_log
+         WHERE call_started_at >= ? AND call_started_at <= ? ${campaignFilter("campaign_id")}
+         GROUP BY campaign_id, disposition`,
+        [start, end, ...scopeParams]
+      ),
+      db.execute(
+        campaignIds
+          ? `SELECT campaign_id, campaign_name FROM vicidial_campaigns WHERE campaign_id IN (${inList(campaignIds)})`
+          : `SELECT campaign_id, campaign_name FROM vicidial_campaigns`,
+        scopeParams
+      ),
+      db.execute(`SELECT vicidial_user, full_name FROM cmx_dialer.app_users WHERE vicidial_user IS NOT NULL`),
+      getLeadsCampaignsWithLeads(campaignIds),
+    ]);
+
+  // Leads metrics — the Leads Calling Dashboard's own per-campaign rows.
+  const leadsIds = leadsCampaigns.map((c) => c.campaignId);
+  const leadsDashboard = leadsIds.length
+    ? await getLeadsCallingDashboard({ startDate, endDate, campaignIds: leadsIds })
+    : { campaigns: [] };
+  const leadsById = new Map(leadsDashboard.campaigns.map((c) => [c.campaignId, c]));
+
+  const nameById = new Map(nameRows.map((r) => [r.campaign_id, r.campaign_name]));
+  const fullNameByUser = new Map(agentRows.map((a) => [a.vicidial_user, a.full_name]));
+  const breakdownById = new Map(breakdown.campaigns.map((c) => [c.campaignId, c]));
+  const abandonedById = new Map(abandonedRows.map((r) => [r.campaignId, Number(r.n) || 0]));
+
+  const dialsByCampaign = new Map(); // campaignId -> Map(agentUser -> { dials, connected })
+  for (const r of dialRows) {
+    if (!dialsByCampaign.has(r.campaignId)) dialsByCampaign.set(r.campaignId, new Map());
+    dialsByCampaign.get(r.campaignId).set(r.agentUser, { dials: Number(r.dials) || 0, connected: Number(r.connected) || 0 });
+  }
+  function dispositionsByCampaign(rows) {
+    const m = new Map();
+    for (const r of rows) {
+      if (!m.has(r.campaignId)) m.set(r.campaignId, []);
+      m.get(r.campaignId).push({ disposition: r.disposition, count: Number(r.n) || 0 });
+    }
+    return m;
+  }
+  const outDisp = dispositionsByCampaign(outDispRows);
+  const inDisp = dispositionsByCampaign(inDispRows);
+  const withPct = (list, total) =>
+    (list || [])
+      .map((d) => ({ ...d, pct: pct(d.count, total) }))
+      .sort((a, b) => b.count - a.count || String(a.disposition).localeCompare(String(b.disposition)));
+
+  const ids = campaignIds
+    ? [...campaignIds]
+    : [...new Set([...breakdownById.keys(), ...abandonedById.keys(), ...dialsByCampaign.keys(), ...inDisp.keys()])];
+
+  const campaigns = ids
+    .map((id) => {
+      const b = breakdownById.get(id);
+      const t = b?.totals;
+      const agentDials = dialsByCampaign.get(id) || new Map();
+      let dials = 0;
+      let connected = 0;
+      for (const d of agentDials.values()) {
+        dials += d.dials;
+        connected += d.connected;
+      }
+      const inboundAnswered = t?.totalInbound || 0;
+      const abandoned = abandonedById.get(id) || 0;
+      const inboundOffered = inboundAnswered + abandoned;
+
+      // Agents: the Aggregated report's rows for this campaign, plus anyone
+      // who only shows up in the dial log.
+      const agentsByUser = new Map();
+      for (const a of b?.agents || []) {
+        agentsByUser.set(a.vicidialUser, {
+          vicidialUser: a.vicidialUser,
+          fullName: a.fullName,
+          totalCalls: a.totalCalls,
+          inboundCalls: a.totalInbound,
+          outboundCalls: a.totalOutbound,
+          phoneHours: (a.ibPhoneSeconds + a.obPhoneSeconds) / 3600,
+          ahtInboundSeconds: a.ahtInboundSeconds,
+          ahtOutboundSeconds: a.ahtOutboundSeconds,
+          avgIbHoldSeconds: a.avgIbHoldSeconds,
+          avgObHoldSeconds: a.avgObHoldSeconds,
+          avgIbAcwSeconds: a.avgIbAcwSeconds,
+          avgObAcwSeconds: a.avgObAcwSeconds,
+        });
+      }
+      for (const [user, d] of agentDials) {
+        const row =
+          agentsByUser.get(user) ||
+          { vicidialUser: user, fullName: fullNameByUser.get(user) || user, totalCalls: 0, inboundCalls: 0, outboundCalls: 0, phoneHours: 0 };
+        row.outboundDials = d.dials;
+        row.outboundConnected = d.connected;
+        row.outboundConnectRatePct = pct(d.connected, d.dials);
+        agentsByUser.set(user, row);
+      }
+      const agents = [...agentsByUser.values()].sort(
+        (x, y) => y.totalCalls - x.totalCalls || String(x.fullName).localeCompare(String(y.fullName))
+      );
+
+      const leads = leadsById.get(id);
+      return {
+        campaignId: id,
+        campaignName: nameById.get(id) || b?.campaignName || id || "Unassigned",
+        totals: {
+          totalCalls: inboundAnswered + (t?.totalOutbound || 0),
+          inboundCalls: inboundAnswered,
+          outboundCalls: t?.totalOutbound || 0,
+          phoneHours: ((t?.ibPhoneSeconds || 0) + (t?.obPhoneSeconds || 0)) / 3600,
+          inboundOffered,
+          inboundAbandoned: abandoned,
+          inboundAnswerRatePct: pct(inboundAnswered, inboundOffered),
+          outboundDials: dials,
+          outboundConnected: connected,
+          outboundConnectRatePct: pct(connected, dials),
+          ahtInboundSeconds: t?.ahtInboundSeconds ?? null,
+          ahtOutboundSeconds: t?.ahtOutboundSeconds ?? null,
+          avgIbHoldSeconds: t?.avgIbHoldSeconds ?? null,
+          avgObHoldSeconds: t?.avgObHoldSeconds ?? null,
+          avgIbAcwSeconds: t?.avgIbAcwSeconds ?? null,
+          avgObAcwSeconds: t?.avgObAcwSeconds ?? null,
+        },
+        outboundDispositions: withPct(outDisp.get(id), dials),
+        inboundDispositions: withPct(inDisp.get(id), inboundAnswered),
+        leads: leads
+          ? {
+              totalLeads: leads.totalLeads,
+              remainingNewLeads: leads.remainingNewLeads,
+              remainingRedialLeads: leads.remainingRedialLeads,
+              resolvedViaInbound: leads.resolvedViaInbound,
+              totalRedials: leads.totalRedials,
+              avgRedialsPerNumber: leads.avgRedialsPerNumber,
+              contactRatePct: leads.contactRatePct,
+            }
+          : null,
+        agents,
+      };
+    })
+    .sort((a, b) => String(a.campaignName).localeCompare(String(b.campaignName)));
+
+  return { startDate, endDate, campaigns };
+}
+
 module.exports = {
+  getCampaignSnapshot,
   getTodayStats,
   getTodayStatsAggregate,
   getEasternDayBoundsForServerClock,

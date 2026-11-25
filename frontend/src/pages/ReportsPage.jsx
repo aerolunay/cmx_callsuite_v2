@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Navigate } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 import Header from "../components/Header";
 import { api } from "../api";
 import { useAuth } from "../context/AuthContext";
@@ -21,6 +21,12 @@ function todayNY() {
 
 function fmtSeconds(seconds) {
   return seconds !== null && seconds !== undefined ? formatDurationHMS(seconds) : "—";
+}
+
+// Total phone time (talk + hold, inbound + outbound) in hours — per explicit request.
+function fmtPhoneHours(row) {
+  if (!row || row.ibPhoneSeconds === undefined) return "—";
+  return ((row.ibPhoneSeconds + row.obPhoneSeconds) / 3600).toFixed(2);
 }
 
 export default function ReportsPage() {
@@ -127,6 +133,7 @@ export default function ReportsPage() {
       { label: "Total Calls", value: "totalCalls" },
       { label: "Inbound Calls", value: "totalInbound" },
       { label: "Outbound Calls", value: "totalOutbound" },
+      { label: "Phone Time (hrs)", value: (row) => fmtPhoneHours(row) },
       { label: "AHT Inbound (s)", value: "ahtInboundSeconds" },
       { label: "AHT Outbound (s)", value: "ahtOutboundSeconds" },
       { label: "Avg IB Hold (s)", value: "avgIbHoldSeconds" },
@@ -207,7 +214,14 @@ export default function ReportsPage() {
     <>
       <Header />
       <div className="page-content page-content-wide">
-        <h2>Reports</h2>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <h2>Reports</h2>
+          {/* Per explicit request — Reports > Snapshot, a screenshot-ready
+              page for several campaigns at once (SnapshotPage.jsx). */}
+          <Link to="/reports/snapshot" className="reports-snapshot-link">
+            Snapshot →
+          </Link>
+        </div>
 
         <div className="card" style={{ marginBottom: 20, display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div>
@@ -286,6 +300,7 @@ export default function ReportsPage() {
                     <th>Total Calls</th>
                     <th>Inbound</th>
                     <th>Outbound</th>
+                    <th title="Talk + hold time (after-call work not included)">Phone Time (hrs)</th>
                     <th>AHT Inbound</th>
                     <th>AHT Outbound</th>
                     <th>Avg IB Hold</th>
@@ -299,6 +314,7 @@ export default function ReportsPage() {
                     <td>{report.grandTotals.totalCalls}</td>
                     <td>{report.grandTotals.totalInbound}</td>
                     <td>{report.grandTotals.totalOutbound}</td>
+                    <td>{fmtPhoneHours(report.grandTotals)}</td>
                     <td>{fmtSeconds(report.grandTotals.ahtInboundSeconds)}</td>
                     <td>{fmtSeconds(report.grandTotals.ahtOutboundSeconds)}</td>
                     <td>{fmtSeconds(report.grandTotals.avgIbHoldSeconds)}</td>
@@ -323,6 +339,7 @@ export default function ReportsPage() {
                       <th>Total Calls</th>
                       <th>Inbound</th>
                       <th>Outbound</th>
+                      <th title="Talk + hold time (after-call work not included)">Phone Time (hrs)</th>
                       <th>AHT Inbound</th>
                       <th>AHT Outbound</th>
                       <th>Avg IB Hold</th>
@@ -336,6 +353,7 @@ export default function ReportsPage() {
                       <td>{camp.totals.totalCalls}</td>
                       <td>{camp.totals.totalInbound}</td>
                       <td>{camp.totals.totalOutbound}</td>
+                      <td>{fmtPhoneHours(camp.totals)}</td>
                       <td>{fmtSeconds(camp.totals.ahtInboundSeconds)}</td>
                       <td>{fmtSeconds(camp.totals.ahtOutboundSeconds)}</td>
                       <td>{fmtSeconds(camp.totals.avgIbHoldSeconds)}</td>
@@ -353,6 +371,7 @@ export default function ReportsPage() {
                       <th>Total Calls</th>
                       <th>Inbound</th>
                       <th>Outbound</th>
+                      <th title="Talk + hold time (after-call work not included)">Phone Time (hrs)</th>
                       <th>AHT Inbound</th>
                       <th>AHT Outbound</th>
                       <th>Avg IB Hold</th>
@@ -364,7 +383,7 @@ export default function ReportsPage() {
                   <tbody>
                     {camp.agents.length === 0 ? (
                       <tr>
-                        <td colSpan={10} style={{ color: "#888" }}>
+                        <td colSpan={11} style={{ color: "#888" }}>
                           No agent activity in this range.
                         </td>
                       </tr>
@@ -375,6 +394,7 @@ export default function ReportsPage() {
                           <td>{a.totalCalls}</td>
                           <td>{a.totalInbound}</td>
                           <td>{a.totalOutbound}</td>
+                          <td>{fmtPhoneHours(a)}</td>
                           <td>{fmtSeconds(a.ahtInboundSeconds)}</td>
                           <td>{fmtSeconds(a.ahtOutboundSeconds)}</td>
                           <td>{fmtSeconds(a.avgIbHoldSeconds)}</td>
