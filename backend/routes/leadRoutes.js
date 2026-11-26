@@ -9,7 +9,7 @@ const { parse: parseCsvSync } = require("csv-parse/sync");
 const { stringify: stringifyCsvSync } = require("csv-stringify/sync");
 const db = require("../config/db");
 const leadCleanupService = require("../services/leadCleanupService");
-const { findClosedOutPhoneNumbers, findRedialPendingPhoneNumbers } = require("../services/leadEligibility");
+const { findClosedOutPhoneNumbers, findOtherCampaignHistory, findRedialPendingPhoneNumbers } = require("../services/leadEligibility");
 const leadDialingService = require("../services/leadDialingService");
 const dialerService = require("../services/dialerService");
 
@@ -194,20 +194,28 @@ router.get("/leads/template", requireAdmin, async (req, res) => {
 /*
 ==================================================
 POST /api/admin/leads/upload
-Body (multipart): file, campaignId, mode ("preview" | "include" | "exclude")
+Body (multipart): file, campaignId, mode ("preview" | "include" | "exclude"),
+                  excludeDispositions (optional JSON array of disposition codes)
 ==================================================
+UPDATED — per explicit request, CAMPAIGN SCOPE: every automatic check
+below (duplicates already on file, closed out, waiting for a redial)
+looks only at the campaign being uploaded to. A number already on, or
+screened on, another campaign is NOT removed — except DNC (DNC list, a
+DNC lead anywhere, or ever disposed Do Not Call), which is removed for
+every campaign. Instead, the preview lists what those numbers were
+disposed as on other campaigns and on inbound calls
+(crossCampaignHistory, one entry per disposition with a count of
+numbers), the admin ticks the dispositions to exclude, and the confirm
+call sends them back as excludeDispositions.
+
 UPDATED — per explicit request: duplicate handling is no longer
 silent. Every upload now goes through THREE possible modes, driven by
 the frontend prompting the admin after a preview:
 
   "preview" — parses the file and reports duplicate counts (both
               WITHIN the file itself, and against phone numbers that
-              already exist ANYWHERE in asterisk.vicidial_list —
-              global scope, not just this campaign, since cross-
-              campaign duplication is exactly what happened with the
-              real CMXBSCSR/CMXBSMOB incident this feature exists to
-              prevent a repeat of). Inserts NOTHING — no list_id is
-              even created yet.
+              already exist on THIS campaign's lists). Inserts NOTHING
+              — no list_id is even created yet.
   "include" — the ORIGINAL behavior, unchanged: every row with a
               phone_number gets inserted, duplicates and all. Kept
               as an explicit choice, not a hidden default, since
@@ -215,7 +223,7 @@ the frontend prompting the admin after a preview:
               treating a lead as fresh again for a new run).
   "exclude" — de-duplicates within the file first (keeps the FIRST
               occurrence of each phone_number), then skips any number
-              that already exists anywhere in vicidial_list, and only
+              that already exists on this campaign's lists, and only
               inserts what's left.
 
 The frontend calls "preview" once, shows the counts with
@@ -230,6 +238,13 @@ imported/skipped counts) is unchanged from the original behavior.
 router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, res) => {
   const { campaignId, mode } = req.body;
   const file = req.file;
+  let excludeDispositions = [];
+  try {
+    const parsed = JSON.parse(req.body.excludeDispositions || "[]");
+    if (Array.isArray(parsed)) excludeDispositions = parsed.map(String);
+  } catch {
+    excludeDispositions = [];
+  }
 
   try {
     if (!campaignId) {
@@ -295,35 +310,57 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
       }
     }
 
-    // Which of these already exist ANYWHERE in vicidial_list —
-    // global scope, not scoped to campaignId, per the header comment.
-    let existingPhoneSet = new Set();
-    if (dedupedWithinFile.length > 0) {
-      const phoneNumbers = dedupedWithinFile.map((r) => r.phone_number);
-      const placeholders = phoneNumbers.map(() => "?").join(",");
+    // Which of these already exist on THIS campaign's lists — per explicit
+    // request a number on another campaign isn't a duplicate here.
+    const existingPhoneSet = new Set();
+    const filePhones = dedupedWithinFile.map((r) => r.phone_number);
+    for (let i = 0; i < filePhones.length; i += 1000) {
+      const chunk = filePhones.slice(i, i + 1000);
       const [existingRows] = await db.execute(
-        `SELECT DISTINCT phone_number FROM asterisk.vicidial_list WHERE phone_number IN (${placeholders})`,
-        phoneNumbers
+        `
+          SELECT DISTINCT l.phone_number
+          FROM asterisk.vicidial_list l
+          JOIN asterisk.vicidial_lists vlt ON vlt.list_id = l.list_id
+          WHERE vlt.campaign_id = ? AND l.phone_number IN (${chunk.map(() => "?").join(",")})
+        `,
+        [campaignId, ...chunk]
       );
-      existingPhoneSet = new Set(existingRows.map((r) => r.phone_number));
+      for (const r of existingRows) existingPhoneSet.add(r.phone_number);
     }
     const duplicatesAgainstExisting = dedupedWithinFile.filter((r) => existingPhoneSet.has(r.phone_number)).length;
 
-    // Per explicit request — numbers already closed out (DNC list, or ever
-    // disposed Not Interested / Do Not Call / Call Ended / Screening
-    // Completed, or whose most recent record is a scheduled callback) are
-    // removed automatically, in both modes: re-uploading
-    // them must never make them callable again. Counted once per number.
-    const closedOutPhoneSet = await findClosedOutPhoneNumbers(dedupedWithinFile.map((r) => r.phone_number));
+    // Removed automatically, in both modes (counted once per number):
+    //   - DNC — any campaign;
+    //   - closed out ON THIS CAMPAIGN (Not Interested / Call Ended /
+    //     Screening Completed / ..., or this campaign's latest call is a
+    //     scheduled callback) — re-uploading must never make them callable
+    //     again here;
+    //   - already waiting for a redial ON THIS CAMPAIGN — the dialer is
+    //     going to call them anyway.
+    // See leadEligibility.js for the definitions.
+    const { dnc: dncPhoneSet, closedOut: closedOutPhoneSet } = await findClosedOutPhoneNumbers(filePhones, campaignId);
+    const skippedDnc = dncPhoneSet.size;
     const skippedClosedOut = closedOutPhoneSet.size;
-    // Per explicit request — numbers already waiting for a redial are left
-    // out too, in both modes: the dialer is going to call them anyway.
-    // Counted separately from (never overlapping) the closed-out ones.
     const redialPendingPhoneSet = await findRedialPendingPhoneNumbers(
-      dedupedWithinFile.map((r) => r.phone_number).filter((p) => !closedOutPhoneSet.has(p))
+      filePhones.filter((p) => !dncPhoneSet.has(p) && !closedOutPhoneSet.has(p)),
+      campaignId
     );
     const skippedPendingRedial = redialPendingPhoneSet.size;
-    const notClosedOut = (r) => !closedOutPhoneSet.has(r.phone_number) && !redialPendingPhoneSet.has(r.phone_number);
+    const autoRemoved = (phone) => dncPhoneSet.has(phone) || closedOutPhoneSet.has(phone) || redialPendingPhoneSet.has(phone);
+
+    // History on OTHER campaigns and inbound calls — only removed for the
+    // dispositions the admin ticked (excludeDispositions).
+    const crossCampaignHistory = await findOtherCampaignHistory(
+      filePhones.filter((p) => !autoRemoved(p)),
+      campaignId
+    );
+    const excludedByChoice = new Set(
+      Object.entries(crossCampaignHistory.phones)
+        .filter(([, codes]) => codes.some((code) => excludeDispositions.includes(code)))
+        .map(([phone]) => phone)
+    );
+    const skippedByDisposition = excludedByChoice.size;
+    const notClosedOut = (r) => !autoRemoved(r.phone_number) && !excludedByChoice.has(r.phone_number);
 
     if (mode === "preview") {
       return res.json({
@@ -335,8 +372,10 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
         invalidPhoneExamples,
         duplicatesWithinFile,
         duplicatesAgainstExisting,
+        skippedDnc,
         skippedClosedOut,
         skippedPendingRedial,
+        crossCampaignHistory,
         wouldImportIfInclude: validRows.filter(notClosedOut).length,
         wouldImportIfExclude: dedupedWithinFile.filter((r) => notClosedOut(r) && !existingPhoneSet.has(r.phone_number)).length,
       });
@@ -350,9 +389,9 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
       return res.status(400).json({
         success: false,
         message:
-          skippedClosedOut > 0 || skippedPendingRedial > 0
-            ? "No rows left to import — every valid row is a duplicate already on file, a number already waiting for a redial, or a number that was already closed out (DNC, Not Interested, Call Ended, Screening Completed)."
-            : "No rows left to import — every valid row is a duplicate of one already on file.",
+          skippedDnc > 0 || skippedClosedOut > 0 || skippedPendingRedial > 0 || skippedByDisposition > 0
+            ? "No rows left to import — every valid row is DNC, a duplicate already on this campaign, a number already waiting for a redial or closed out on this campaign, or excluded by the dispositions you picked."
+            : "No rows left to import — every valid row is a duplicate of one already on this campaign.",
       });
     }
 
@@ -406,8 +445,10 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
       imported: rowsToInsert.length,
       skippedMissingPhone,
       skippedInvalidPhone,
+      skippedDnc,
       skippedClosedOut,
       skippedPendingRedial,
+      skippedByDisposition,
       skippedDuplicateWithinFile: mode === "exclude" ? duplicatesWithinFile : 0,
       skippedDuplicateExisting: mode === "exclude" ? duplicatesAgainstExisting : 0,
     });
@@ -425,20 +466,18 @@ LEADS CLEANUP — NEW, per explicit request
 ==================================================
 Automatically finds and removes leads whose phone_number is either:
   (a) tagged SCREENING_COMPLETED in EITHER cmx_dialer.dialer_call_log
-      (outbound) OR cmx_dialer.inbound_call_log (inbound) — checking
-      both because a number could have reached that outcome from
-      either direction, not just the outbound leads-calling side this
-      app's own dashboard focuses on.
-  (b) present in asterisk.vicidial_dnc.
+      (outbound) OR cmx_dialer.inbound_call_log (inbound) on a call
+      logged to the lead's OWN campaign — per explicit request, being
+      screened on another campaign doesn't remove a lead.
+  (b) present in asterisk.vicidial_dnc (any campaign).
 
 Same preview-then-confirm pattern as the upload duplicate-handling
 above, and for the same reason: this deletes real lead rows, so an
 admin should see the count before committing, not discover it after.
 
 Optional campaignId scopes the check/delete to one campaign's own
-lists; omitted means every campaign's leads are checked/deleted (a
-number tagged DNC or SCREENING_COMPLETED has no reason to still be
-eligible for ANY campaign, not just one).
+lists; omitted means every campaign's leads are checked (each against
+its own campaign's screenings, plus DNC).
 
 Every deleted row is logged to cmx_dialer.deleted_leads_log first (see
 006_add_deleted_leads_log.sql) — a permanent, queryable audit trail,

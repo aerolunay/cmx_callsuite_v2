@@ -31,6 +31,25 @@ const LEAD_PHONE = "CONVERT(l.phone_number USING latin1)";
 const LEAD_PHONE_1 = `CONCAT('1', ${LEAD_PHONE})`;
 const LEAD_PHONE_PLUS1 = `CONCAT('+1', ${LEAD_PHONE})`;
 
+/*
+Per explicit request — CAMPAIGN SCOPE. Every rule below that removes a
+lead (reached, closed out, scheduled callback, a newer copy, the daily
+call limit) only looks at history on the SAME campaign the lead is
+loaded into. A number loaded into Campaign 2 that was screened or
+reached on Campaign 1 is still dialed on Campaign 2. The one exception
+is DNC, which applies everywhere (DNC_BLOCK_SQL). History from other
+campaigns and inbound calls is shown at upload time instead, where the
+admin picks which dispositions to exclude (findOtherCampaignHistory).
+
+LEAD_CAMPAIGN is the lead row's campaign (via its list); LEAD_CAMPAIGN_L1
+is the same converted to latin1 to compare with the call logs'
+campaign_id (latin1), same reasoning as LEAD_PHONE. Expects the lead row
+aliased `l`. Only reads vicidial_lists, so it also works inside
+startRetryCycle's UPDATE of vicidial_list.
+*/
+const LEAD_CAMPAIGN = "(SELECT lcl.campaign_id FROM vicidial_lists lcl WHERE lcl.list_id = l.list_id)";
+const LEAD_CAMPAIGN_L1 = `CONVERT(${LEAD_CAMPAIGN} USING latin1)`;
+
 // CALLBK (Callback) isn't listed: per explicit request a callback lead is
 // decided by its number's most recent call record — see
 // CALLBACK_LEAD_REOPENED_SQL.
@@ -66,7 +85,7 @@ const CLOSED_OUT_DISPOSITIONS_LIST = [
 const CLOSED_OUT_DISPOSITIONS = `(${CLOSED_OUT_DISPOSITIONS_LIST.map((d) => `'${d}'`).join(", ")})`;
 
 // Per explicit request — a number whose MOST RECENT call record (outbound
-// or inbound, any lead row, any campaign) is a scheduled callback is
+// or inbound, any lead row) ON THE LEAD'S OWN CAMPAIGN is a scheduled callback is
 // removed from auto-dialing and from re-uploads; the callback itself is
 // worked from the Scheduled Callbacks list (dialerRoutes.js). An older
 // callback followed by any later call to/from the number doesn't count.
@@ -96,10 +115,11 @@ const NUMBER_LOG_SOURCES = [
   ["cmx_dialer.inbound_call_log", "caller_id_number", LEAD_PHONE_PLUS1],
 ];
 
-// SQL that's true when the number's MOST RECENT call record (across every
-// source above) matches: some matching record exists with no call to/from
-// the number after it. outboundPred / inboundPred take a disposition
-// column and return a condition. `tag` keeps aliases distinct.
+// SQL that's true when the number's MOST RECENT call record ON THE LEAD'S
+// OWN CAMPAIGN (across every source above) matches: some matching record
+// exists with no later call to/from the number on that campaign.
+// outboundPred / inboundPred take a disposition column and return a
+// condition. `tag` keeps aliases distinct.
 function latestRecordMatchesSql(tag, outboundPred, inboundPred) {
   return (
     "(" +
@@ -108,11 +128,11 @@ function latestRecordMatchesSql(tag, outboundPred, inboundPred) {
       const cur = `${tag}${j}`;
       const noLaterRecord = NUMBER_LOG_SOURCES.map(
         ([t, c, n], k) =>
-          `NOT EXISTS (SELECT 1 FROM ${t} ${cur}_${k} WHERE ${cur}_${k}.${c} = ${n} AND ${cur}_${k}.call_started_at > ${cur}.call_started_at)`
+          `NOT EXISTS (SELECT 1 FROM ${t} ${cur}_${k} WHERE ${cur}_${k}.${c} = ${n} AND ${cur}_${k}.campaign_id = ${LEAD_CAMPAIGN_L1} AND ${cur}_${k}.call_started_at > ${cur}.call_started_at)`
       ).join("\n              AND ");
       return `EXISTS (
           SELECT 1 FROM ${table} ${cur}
-          WHERE ${cur}.${col} = ${num} AND ${pred(`${cur}.disposition`)}
+          WHERE ${cur}.${col} = ${num} AND ${cur}.campaign_id = ${LEAD_CAMPAIGN_L1} AND ${pred(`${cur}.disposition`)}
               AND ${noLaterRecord}
         )`;
     }).join("\n        OR ") +
@@ -163,29 +183,47 @@ const INBOUND_CLOSED_OUT_DISPOSITIONS =
 // recent record (LATEST_IS_CALLBACK_SQL).
 const INBOUND_ELIGIBILITY_CLOSED_OUT_DISPOSITIONS = INBOUND_CLOSED_OUT_DISPOSITIONS.replace("'CALLBACK_REQUESTED', ", "");
 
-// Appended to a WHERE clause whose lead row is aliased `l`. The rules have
-// to hold for the PHONE NUMBER, not just the lead row: the same number can
-// sit on several lead rows (a re-upload with "Include duplicates", or
-// another list/campaign). So besides this row's own status/reset flag:
-//   - skip it when any other row with the same number reached someone
-//     (status outside NOT_REACHED_LEAD_STATUSES) — reached once, never
-//     called again, re-upload or not. A Callback (CALLBK) row only counts
-//     while CALLBACK_LEAD_REOPENED_SQL is false;
-//   - skip it when a NEWER row with the same number sits on an active
-//     list — per explicit request, re-uploading not-reached numbers means
-//     "call these again", so the newest copy is the one that gets dialed
-//     (with its own fresh attempt counters) and the older copies retire.
-//     One copy per number, so a number is never dialed twice per cycle.
-//   - skip it when the number's most recent call record is a scheduled
-//     callback (LATEST_IS_CALLBACK_SQL).
+// Per explicit request — DNC applies to every campaign: the number is on
+// the DNC list (a Do Not Call disposition adds it there — dialerService
+// saveDisposition), any lead row with it is DNC, or it was ever disposed
+// Do Not Call on any campaign, outbound or inbound. Expects `l`.
+const DNC_BLOCK_SQL = `
+        AND NOT EXISTS (SELECT 1 FROM vicidial_dnc d WHERE d.phone_number = l.phone_number)
+        AND NOT EXISTS (SELECT 1 FROM vicidial_list od WHERE od.phone_number = l.phone_number AND od.status = 'DNC')
+        AND NOT EXISTS (SELECT 1 FROM cmx_dialer.dialer_call_log cd WHERE cd.phone_number = ${LEAD_PHONE} AND cd.disposition = 'DO_NOT_CALL')
+        AND NOT EXISTS (SELECT 1 FROM cmx_dialer.dialer_call_log cd WHERE cd.phone_number = ${LEAD_PHONE_1} AND cd.disposition = 'DO_NOT_CALL')
+        AND NOT EXISTS (SELECT 1 FROM cmx_dialer.inbound_call_log idn WHERE idn.caller_id_number = ${LEAD_PHONE} AND idn.disposition = 'DO_NOT_CALL')
+        AND NOT EXISTS (SELECT 1 FROM cmx_dialer.inbound_call_log idn WHERE idn.caller_id_number = ${LEAD_PHONE_1} AND idn.disposition = 'DO_NOT_CALL')
+        AND NOT EXISTS (SELECT 1 FROM cmx_dialer.inbound_call_log idn WHERE idn.caller_id_number = ${LEAD_PHONE_PLUS1} AND idn.disposition = 'DO_NOT_CALL')`;
+
+// Appended to a WHERE clause whose lead row is aliased `l`. Besides DNC
+// (every campaign), the rules hold for the PHONE NUMBER WITHIN THE LEAD'S
+// OWN CAMPAIGN — the same number can sit on several lead rows there (a
+// re-upload with "Include duplicates"). So besides this row's own
+// status/reset flag:
+//   - skip it when another row with the same number ON THIS CAMPAIGN
+//     reached someone (status outside NOT_REACHED_LEAD_STATUSES) —
+//     reached once, never called again on this campaign. A Callback
+//     (CALLBK) row only counts while CALLBACK_LEAD_REOPENED_SQL is false;
+//   - skip it when a NEWER row with the same number on an active list OF
+//     THIS CAMPAIGN exists — re-uploading not-reached numbers means "call
+//     these again", so the newest copy is the one that gets dialed (with
+//     its own fresh attempt counters) and the older copies retire. One
+//     copy per number per campaign;
+//   - skip it when the number was closed out on this campaign (outbound,
+//     or an inbound call logged to this same campaign);
+//   - skip it when the number's most recent call record on this campaign
+//     is a scheduled callback (LATEST_IS_CALLBACK_SQL).
+// Rows, calls and dispositions on OTHER campaigns never remove a lead —
+// per explicit request (see LEAD_CAMPAIGN above).
 // NUMBER_BLOCKS_SQL is the phone-number part alone (shared with the Leads
 // dashboard's "Remaining for Redial", which looks at already-dialed rows).
-const NUMBER_BLOCKS_SQL = `
-        AND NOT EXISTS (SELECT 1 FROM vicidial_dnc d WHERE d.phone_number = l.phone_number)
+const NUMBER_BLOCKS_SQL = `${DNC_BLOCK_SQL}
         AND NOT EXISTS (
           SELECT 1 FROM vicidial_list o
           JOIN vicidial_lists ol ON ol.list_id = o.list_id
           WHERE o.phone_number = l.phone_number AND o.lead_id <> l.lead_id
+            AND ol.campaign_id = ${LEAD_CAMPAIGN}
             AND (
               (o.status NOT IN ${NOT_REACHED_LEAD_STATUSES} AND o.status <> 'CALLBK')
               OR (o.lead_id > l.lead_id AND ol.active = 'Y')
@@ -194,25 +232,36 @@ const NUMBER_BLOCKS_SQL = `
         AND NOT (
           EXISTS (
             SELECT 1 FROM vicidial_list ocb
+            JOIN vicidial_lists ocbl ON ocbl.list_id = ocb.list_id
             WHERE ocb.phone_number = l.phone_number AND ocb.lead_id <> l.lead_id AND ocb.status = 'CALLBK'
+              AND ocbl.campaign_id = ${LEAD_CAMPAIGN}
           )
           AND NOT ${CALLBACK_LEAD_REOPENED_SQL}
         )
         AND NOT EXISTS (
           SELECT 1 FROM cmx_dialer.dialer_call_log c
           WHERE c.phone_number = ${LEAD_PHONE} AND c.disposition IN ${CLOSED_OUT_DISPOSITIONS}
+            AND c.campaign_id = ${LEAD_CAMPAIGN_L1}
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM cmx_dialer.dialer_call_log c
+          WHERE c.phone_number = ${LEAD_PHONE_1} AND c.disposition IN ${CLOSED_OUT_DISPOSITIONS}
+            AND c.campaign_id = ${LEAD_CAMPAIGN_L1}
         )
         AND NOT EXISTS (
           SELECT 1 FROM cmx_dialer.inbound_call_log i
           WHERE i.caller_id_number = ${LEAD_PHONE_1} AND i.disposition IN ${INBOUND_ELIGIBILITY_CLOSED_OUT_DISPOSITIONS}
+            AND i.campaign_id = ${LEAD_CAMPAIGN_L1}
         )
         AND NOT EXISTS (
           SELECT 1 FROM cmx_dialer.inbound_call_log i
           WHERE i.caller_id_number = ${LEAD_PHONE} AND i.disposition IN ${INBOUND_ELIGIBILITY_CLOSED_OUT_DISPOSITIONS}
+            AND i.campaign_id = ${LEAD_CAMPAIGN_L1}
         )
         AND NOT EXISTS (
           SELECT 1 FROM cmx_dialer.inbound_call_log i
           WHERE i.caller_id_number = ${LEAD_PHONE_PLUS1} AND i.disposition IN ${INBOUND_ELIGIBILITY_CLOSED_OUT_DISPOSITIONS}
+            AND i.campaign_id = ${LEAD_CAMPAIGN_L1}
         )
         AND NOT ${LATEST_IS_CALLBACK_SQL}`;
 
@@ -240,9 +289,10 @@ const RETRYABLE_LEAD_STATUSES = "('NA', 'N', 'AM', 'A', 'B')";
 // (CALLBACK_LEAD_REOPENED_SQL). Expects the lead row aliased `l`.
 const RETRYABLE_LEAD_SQL = `(l.status IN ${RETRYABLE_LEAD_STATUSES} OR (l.status = 'CALLBK' AND ${CALLBACK_LEAD_REOPENED_SQL}))`;
 
-// Per explicit request — ONE daily limit per phone number: every outbound
-// call to the number today counts (any campaign, any outcome, callbacks
-// and manual dials included), compared on the bare 10 digits or "1" + 10.
+// Per explicit request — the daily limit is per phone number PER CAMPAIGN:
+// every outbound call to the number today on the lead's own campaign
+// counts (any outcome, callbacks and manual dials on that campaign
+// included), compared on the bare 10 digits or "1" + 10.
 // Expects the lead row aliased `l` and TWO `?`s, both the start of today
 // (Eastern — statsService.getEasternDayBoundsForServerClock) — one per
 // stored number format, see LEAD_PHONE. The limit
@@ -250,8 +300,8 @@ const RETRYABLE_LEAD_SQL = `(l.status IN ${RETRYABLE_LEAD_STATUSES} OR (l.status
 // screen saves the single "Max calls per number per day" setting into all
 // three of the old per-outcome columns, so no schema change was needed.
 const CALLS_TO_NUMBER_TODAY_SQL = `(
-          (SELECT COUNT(*) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = ${LEAD_PHONE} AND dc.call_started_at >= ?)
-          + (SELECT COUNT(*) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = ${LEAD_PHONE_1} AND dc.call_started_at >= ?)
+          (SELECT COUNT(*) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = ${LEAD_PHONE} AND dc.campaign_id = ${LEAD_CAMPAIGN_L1} AND dc.call_started_at >= ?)
+          + (SELECT COUNT(*) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = ${LEAD_PHONE_1} AND dc.campaign_id = ${LEAD_CAMPAIGN_L1} AND dc.call_started_at >= ?)
         )`;
 const DEFAULT_MAX_CALLS_PER_NUMBER_PER_DAY = 3;
 
@@ -272,95 +322,131 @@ async function startOfTodayForServerClock() {
   return start;
 }
 
-// Per explicit request — which of these bare 10-digit numbers must never
-// be uploaded again: on the DNC list, or ever disposed Not Interested,
-// Do Not Call, Call Ended or Screening Completed (outbound or inbound),
-// or whose most recent call record is a scheduled callback (see
-// findLatestCallbackPhoneNumbers).
-// Logged numbers can be 10 digits, "1" + 10 or "+1" + 10 (inbound caller
-// IDs especially), so they're compared on their last 10 digits.
-async function findClosedOutPhoneNumbers(phoneNumbers) {
-  if (phoneNumbers.length === 0) return new Set();
-  const placeholders = phoneNumbers.map(() => "?").join(",");
-  const dispositionPlaceholders = CLOSED_OUT_DISPOSITIONS_LIST.map(() => "?").join(",");
+// Every stored form of a bare 10-digit number in the call logs.
+const phoneForms = (p) => [p, `1${p}`, `+1${p}`];
+const CHUNK = 1000;
 
-  const [dncRows] = await db.execute(
-    `SELECT phone_number FROM asterisk.vicidial_dnc WHERE phone_number IN (${placeholders})`,
-    phoneNumbers
-  );
-  const [loggedRows] = await db.execute(
-    `
-      SELECT DISTINCT RIGHT(phone_number, 10) AS phone_number
-      FROM cmx_dialer.dialer_call_log WHERE disposition IN (${dispositionPlaceholders})
-      UNION
-      SELECT DISTINCT RIGHT(caller_id_number, 10) AS phone_number
-      FROM cmx_dialer.inbound_call_log WHERE disposition IN (${dispositionPlaceholders})
-    `,
-    [...CLOSED_OUT_DISPOSITIONS_LIST, ...CLOSED_OUT_DISPOSITIONS_LIST]
-  );
-
-  const wanted = new Set(phoneNumbers);
-  const closedOut = new Set(dncRows.map((r) => r.phone_number));
-  for (const row of loggedRows) {
-    if (wanted.has(row.phone_number)) closedOut.add(row.phone_number);
-  }
-  for (const phone of await findLatestCallbackPhoneNumbers(phoneNumbers)) closedOut.add(phone);
-  return closedOut;
-}
-
-// Per explicit request — which of these bare 10-digit numbers have a
-// scheduled callback as their MOST RECENT call record, outbound or inbound
-// (same rule as LATEST_IS_CALLBACK_BLOCK_SQL). Looks up only these numbers,
-// in every stored format, so the phone indexes are used; chunked to keep
-// the IN lists reasonable on large uploads.
-async function findLatestCallbackPhoneNumbers(phoneNumbers) {
-  const latest = new Map(); // 10 digits -> { at, disposition }
-  const CHUNK = 1000;
+// Call-log rows (outbound + inbound) for these numbers, in chunks so the
+// IN lists stay reasonable on large uploads. Uses the phone indexes.
+async function callLogRowsFor(phoneNumbers) {
+  const rows = [];
   for (let i = 0; i < phoneNumbers.length; i += CHUNK) {
-    const chunk = phoneNumbers.slice(i, i + CHUNK);
-    const forms = chunk.flatMap((p) => [p, `1${p}`, `+1${p}`]);
+    const forms = phoneNumbers.slice(i, i + CHUNK).flatMap(phoneForms);
     const placeholders = forms.map(() => "?").join(",");
-    const [rows] = await db.execute(
+    const [chunkRows] = await db.execute(
       `
-        SELECT RIGHT(phone_number, 10) AS phone, call_started_at AS at, disposition
+        SELECT RIGHT(phone_number, 10) AS phone, campaign_id AS campaignId, call_started_at AS at, disposition, 'outbound' AS direction
         FROM cmx_dialer.dialer_call_log WHERE phone_number IN (${placeholders})
         UNION ALL
-        SELECT RIGHT(caller_id_number, 10), call_started_at, disposition
+        SELECT RIGHT(caller_id_number, 10), campaign_id, call_started_at, disposition, 'inbound'
         FROM cmx_dialer.inbound_call_log WHERE caller_id_number IN (${placeholders})
       `,
       [...forms, ...forms]
     );
-    for (const row of rows) {
-      const prev = latest.get(row.phone);
-      if (!prev || new Date(row.at) > new Date(prev.at)) latest.set(row.phone, row);
-    }
+    rows.push(...chunkRows);
   }
-  const result = new Set();
-  for (const [phone, row] of latest) {
-    if (isCallbackScheduled(row.disposition)) result.add(phone);
+  return rows;
+}
+
+/*
+Per explicit request — which of these bare 10-digit numbers are removed
+from an upload to `campaignId` automatically:
+  - DNC, any campaign: on the DNC list, a DNC lead row anywhere, or ever
+    disposed Do Not Call (returned separately as `dnc`);
+  - closed out ON THIS CAMPAIGN: disposed Screening Completed / Call
+    Ended / Not Interested / ... (CLOSED_OUT_DISPOSITIONS_LIST) on a call
+    logged to this campaign, or this campaign's most recent call to the
+    number is a scheduled callback (returned as `closedOut`).
+History on other campaigns never removes a number here — see
+findOtherCampaignHistory.
+*/
+async function findClosedOutPhoneNumbers(phoneNumbers, campaignId) {
+  const dnc = new Set();
+  const closedOut = new Set();
+  if (phoneNumbers.length === 0) return { dnc, closedOut };
+
+  for (let i = 0; i < phoneNumbers.length; i += CHUNK) {
+    const chunk = phoneNumbers.slice(i, i + CHUNK);
+    const placeholders = chunk.map(() => "?").join(",");
+    const [dncRows] = await db.execute(
+      `
+        SELECT phone_number FROM asterisk.vicidial_dnc WHERE phone_number IN (${placeholders})
+        UNION
+        SELECT RIGHT(phone_number, 10) FROM asterisk.vicidial_list WHERE status = 'DNC' AND phone_number IN (${placeholders})
+      `,
+      [...chunk, ...chunk]
+    );
+    for (const r of dncRows) dnc.add(r.phone_number);
   }
-  return result;
+
+  const latestOnCampaign = new Map(); // phone -> latest row on this campaign
+  for (const row of await callLogRowsFor(phoneNumbers)) {
+    if (row.disposition === "DO_NOT_CALL") dnc.add(row.phone);
+    if (row.campaignId !== campaignId) continue;
+    if (CLOSED_OUT_DISPOSITIONS_LIST.includes(row.disposition)) closedOut.add(row.phone);
+    const prev = latestOnCampaign.get(row.phone);
+    if (!prev || new Date(row.at) > new Date(prev.at)) latestOnCampaign.set(row.phone, row);
+  }
+  for (const [phone, row] of latestOnCampaign) {
+    if (isCallbackScheduled(row.disposition)) closedOut.add(phone);
+  }
+  for (const phone of dnc) closedOut.delete(phone);
+  return { dnc, closedOut };
+}
+
+/*
+Per explicit request — what these numbers were disposed as on OTHER
+campaigns (outbound) and on inbound calls. Nothing is removed for this:
+the upload preview lists each disposition with how many numbers carry it
+("Exclude 25 leads tagged as Screening Completed"), and only the ones the
+admin ticks are excluded. Returns { dispositions: [{ code, count }],
+phones: { phone: [codes] } } — `count` is distinct numbers.
+*/
+async function findOtherCampaignHistory(phoneNumbers, campaignId) {
+  const byPhone = new Map();
+  for (const row of await callLogRowsFor(phoneNumbers)) {
+    if (row.direction === "outbound" && row.campaignId === campaignId) continue;
+    if (!row.disposition) continue;
+    if (!byPhone.has(row.phone)) byPhone.set(row.phone, new Set());
+    byPhone.get(row.phone).add(row.disposition);
+  }
+  const counts = new Map();
+  const phones = {};
+  for (const [phone, codes] of byPhone) {
+    phones[phone] = [...codes];
+    for (const code of codes) counts.set(code, (counts.get(code) || 0) + 1);
+  }
+  const dispositions = [...counts.entries()]
+    .map(([code, count]) => ({ code, count }))
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+  return { dispositions, phones };
 }
 
 // Per explicit request — which of these bare 10-digit numbers are already
-// waiting for a redial (see REDIAL_PENDING_SQL). Uploading them again
-// would only duplicate a call the dialer is going to make anyway, so the
-// upload leaves them out.
-async function findRedialPendingPhoneNumbers(phoneNumbers) {
+// waiting for a redial ON THIS CAMPAIGN (see REDIAL_PENDING_SQL).
+// Uploading them again would only duplicate a call the dialer is going to
+// make anyway, so the upload leaves them out. A redial pending on another
+// campaign doesn't count.
+async function findRedialPendingPhoneNumbers(phoneNumbers, campaignId) {
   if (phoneNumbers.length === 0) return new Set();
   const todayStart = await startOfTodayForServerClock();
-  const placeholders = phoneNumbers.map(() => "?").join(",");
-  const [rows] = await db.execute(
-    `
-      SELECT DISTINCT l.phone_number
-      FROM asterisk.vicidial_list l
-      JOIN asterisk.vicidial_lists vlt ON vlt.list_id = l.list_id
-      LEFT JOIN cmx_dialer.campaign_autodial_rules r ON r.campaign_id = vlt.campaign_id
-      WHERE l.phone_number IN (${placeholders}) AND ${REDIAL_PENDING_SQL}
-    `,
-    [...phoneNumbers, todayStart, todayStart]
-  );
-  return new Set(rows.map((r) => r.phone_number));
+  const result = new Set();
+  for (let i = 0; i < phoneNumbers.length; i += CHUNK) {
+    const chunk = phoneNumbers.slice(i, i + CHUNK);
+    const placeholders = chunk.map(() => "?").join(",");
+    const [rows] = await db.execute(
+      `
+        SELECT DISTINCT l.phone_number
+        FROM asterisk.vicidial_list l
+        JOIN asterisk.vicidial_lists vlt ON vlt.list_id = l.list_id
+        LEFT JOIN cmx_dialer.campaign_autodial_rules r ON r.campaign_id = vlt.campaign_id
+        WHERE vlt.campaign_id = ? AND l.phone_number IN (${placeholders}) AND ${REDIAL_PENDING_SQL}
+      `,
+      [campaignId, ...chunk, todayStart, todayStart]
+    );
+    for (const r of rows) result.add(r.phone_number);
+  }
+  return result;
 }
 
 module.exports = {
@@ -376,5 +462,6 @@ module.exports = {
   LEAD_ELIGIBILITY_SQL,
   REDIAL_PENDING_SQL,
   findClosedOutPhoneNumbers,
+  findOtherCampaignHistory,
   findRedialPendingPhoneNumbers,
 };

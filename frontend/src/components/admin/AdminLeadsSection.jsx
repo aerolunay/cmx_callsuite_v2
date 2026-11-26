@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import LoadingSpinner from "../LoadingSpinner";
+import { inboundDispositionLabel, outboundLabel } from "../../utils/snapshot";
+
+// A disposition code's label, whether it came from an outbound or inbound call.
+function anyDispositionLabel(code) {
+  const label = outboundLabel(code);
+  return label !== code ? label : inboundDispositionLabel(code);
+}
 
 /*
 ==================================================
@@ -78,6 +85,9 @@ export default function AdminLeadsSection() {
   const [uploadPreview, setUploadPreview] = useState(null);
   const [uploadResult, setUploadResult] = useState(null);
   const [uploadError, setUploadError] = useState("");
+  // Per explicit request — dispositions from OTHER campaigns / inbound calls
+  // the admin ticked to exclude from this upload (see leadRoutes.js).
+  const [uploadExcludeDispositions, setUploadExcludeDispositions] = useState([]);
 
   // Clean Up Leads (SCREENING_COMPLETED + DNC) — NEW
   const [cleanupCampaignId, setCleanupCampaignId] = useState("");
@@ -202,6 +212,7 @@ export default function AdminLeadsSection() {
     setUploadError("");
     setUploadResult(null);
     setUploadPreview(null);
+    setUploadExcludeDispositions([]);
     try {
       const formData = new FormData();
       formData.append("campaignId", uploadCampaignId);
@@ -209,6 +220,27 @@ export default function AdminLeadsSection() {
       formData.append("mode", "preview");
       const preview = await api.uploadLeads(formData);
       setUploadPreview(preview);
+    } catch (err) {
+      setUploadError(err.message);
+    } finally {
+      setUploadBusy(false);
+    }
+  }
+
+  async function handleToggleExcludeDisposition(code) {
+    const next = uploadExcludeDispositions.includes(code)
+      ? uploadExcludeDispositions.filter((c) => c !== code)
+      : [...uploadExcludeDispositions, code];
+    setUploadExcludeDispositions(next);
+    setUploadBusy(true);
+    setUploadError("");
+    try {
+      const formData = new FormData();
+      formData.append("campaignId", uploadCampaignId);
+      formData.append("file", uploadFile);
+      formData.append("mode", "preview");
+      formData.append("excludeDispositions", JSON.stringify(next));
+      setUploadPreview(await api.uploadLeads(formData));
     } catch (err) {
       setUploadError(err.message);
     } finally {
@@ -224,10 +256,12 @@ export default function AdminLeadsSection() {
       formData.append("campaignId", uploadCampaignId);
       formData.append("file", uploadFile);
       formData.append("mode", mode);
+      formData.append("excludeDispositions", JSON.stringify(uploadExcludeDispositions));
       const result = await api.uploadLeads(formData);
       setUploadResult(result);
       setUploadPreview(null);
       setUploadFile(null);
+      setUploadExcludeDispositions([]);
     } catch (err) {
       setUploadError(err.message);
     } finally {
@@ -237,6 +271,7 @@ export default function AdminLeadsSection() {
 
   function handleUploadCancel() {
     setUploadPreview(null);
+    setUploadExcludeDispositions([]);
   }
 
   /*
@@ -455,8 +490,10 @@ export default function AdminLeadsSection() {
             {uploadResult.skippedMissingPhone > 0 ? ` (${uploadResult.skippedMissingPhone} row(s) skipped — missing phone number)` : ""}
             {uploadResult.skippedInvalidPhone > 0 ? ` (${uploadResult.skippedInvalidPhone} row(s) skipped — phone number isn't 10 digits)` : ""}
             {uploadResult.skippedDuplicateWithinFile > 0 ? ` (${uploadResult.skippedDuplicateWithinFile} duplicate row(s) within the file skipped)` : ""}
-            {uploadResult.skippedDuplicateExisting > 0 ? ` (${uploadResult.skippedDuplicateExisting} number(s) already on file skipped)` : ""}
-            {uploadResult.skippedClosedOut > 0 ? ` (${uploadResult.skippedClosedOut} closed-out number(s) removed)` : ""}
+            {uploadResult.skippedDuplicateExisting > 0 ? ` (${uploadResult.skippedDuplicateExisting} number(s) already on this campaign skipped)` : ""}
+            {uploadResult.skippedDnc > 0 ? ` (${uploadResult.skippedDnc} DNC number(s) removed)` : ""}
+            {uploadResult.skippedClosedOut > 0 ? ` (${uploadResult.skippedClosedOut} number(s) already closed out on this campaign removed)` : ""}
+            {uploadResult.skippedByDisposition > 0 ? ` (${uploadResult.skippedByDisposition} number(s) excluded by the dispositions you picked)` : ""}
             {uploadResult.skippedPendingRedial > 0 ? ` (${uploadResult.skippedPendingRedial} number(s) already waiting for a redial left out)` : ""}.
           </div>
         )}
@@ -513,19 +550,47 @@ export default function AdminLeadsSection() {
             )}
             <ul style={{ fontSize: 14, marginTop: 4 }}>
               <li>{uploadPreview.duplicatesWithinFile} duplicate row(s) within this file</li>
-              <li>{uploadPreview.duplicatesAgainstExisting} number(s) already on file (any campaign)</li>
+              <li>{uploadPreview.duplicatesAgainstExisting} number(s) already on this campaign</li>
+              {uploadPreview.skippedDnc > 0 && (
+                <li>{uploadPreview.skippedDnc} number(s) will be removed automatically — DNC (any campaign)</li>
+              )}
               {uploadPreview.skippedClosedOut > 0 && (
                 <li>
-                  {uploadPreview.skippedClosedOut} number(s) will be removed automatically — already closed out (DNC,
-                  Not Interested, Call Ended or Screening Completed)
+                  {uploadPreview.skippedClosedOut} number(s) will be removed automatically — already closed out on this
+                  campaign (Not Interested, Call Ended, Screening Completed, or a scheduled callback)
                 </li>
               )}
               {uploadPreview.skippedPendingRedial > 0 && (
                 <li>
-                  {uploadPreview.skippedPendingRedial} number(s) will be left out — already waiting for a redial
+                  {uploadPreview.skippedPendingRedial} number(s) will be left out — already waiting for a redial on this
+                  campaign
                 </li>
               )}
             </ul>
+
+            {/* Per explicit request — history on OTHER campaigns and inbound
+                calls never removes a number on its own; tick a disposition
+                to exclude every number that carries it. */}
+            {uploadPreview.crossCampaignHistory?.dispositions?.length > 0 && (
+              <div className="card" style={{ margin: "10px 0", padding: 12 }}>
+                <strong style={{ fontSize: 14 }}>Already called on other campaigns or inbound</strong>
+                <p style={{ fontSize: 13, color: "#667085", margin: "4px 0 8px" }}>
+                  These numbers stay in the upload unless you tick a disposition below. A number can carry more than
+                  one disposition.
+                </p>
+                {uploadPreview.crossCampaignHistory.dispositions.map((d) => (
+                  <label key={d.code} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, padding: "3px 0" }}>
+                    <input
+                      type="checkbox"
+                      checked={uploadExcludeDispositions.includes(d.code)}
+                      disabled={uploadBusy}
+                      onChange={() => handleToggleExcludeDisposition(d.code)}
+                    />
+                    Exclude {d.count} lead{d.count === 1 ? "" : "s"} tagged as {anyDispositionLabel(d.code)}
+                  </label>
+                ))}
+              </div>
+            )}
             <p style={{ fontSize: 14 }}>
               <strong>Include duplicates:</strong> imports {uploadPreview.wouldImportIfInclude} lead(s).
               <br />

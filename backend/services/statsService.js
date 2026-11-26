@@ -699,14 +699,16 @@ async function getLeadsCallingDashboard({ startDate, endDate, campaignIds }) {
           SELECT DISTINCT lead_id, campaign_id FROM cmx_dialer.dialer_call_log
           WHERE call_started_at BETWEEN ? AND ? AND lead_id > 0
         ) dlr ON dlr.lead_id = l.lead_id AND dlr.campaign_id = vlt.campaign_id
+        -- Per explicit request (campaign scope, leadEligibility.js) — only an
+        -- inbound call logged to the lead's own campaign closes it out.
         LEFT JOIN (
-          SELECT DISTINCT RIGHT(caller_id_number, 10) AS phone FROM cmx_dialer.inbound_call_log
+          SELECT DISTINCT RIGHT(caller_id_number, 10) AS phone, campaign_id FROM cmx_dialer.inbound_call_log
           WHERE disposition IN ${INBOUND_CLOSED_OUT_DISPOSITIONS} AND call_started_at BETWEEN ? AND ?
-        ) icr ON icr.phone = RIGHT(${LEAD_PHONE}, 10)
+        ) icr ON icr.phone = RIGHT(${LEAD_PHONE}, 10) AND icr.campaign_id = CONVERT(vlt.campaign_id USING latin1)
         LEFT JOIN (
-          SELECT DISTINCT RIGHT(caller_id_number, 10) AS phone FROM cmx_dialer.inbound_call_log
+          SELECT DISTINCT RIGHT(caller_id_number, 10) AS phone, campaign_id FROM cmx_dialer.inbound_call_log
           WHERE disposition IN ${INBOUND_CLOSED_OUT_DISPOSITIONS}
-        ) ica ON ica.phone = RIGHT(${LEAD_PHONE}, 10)
+        ) ica ON ica.phone = RIGHT(${LEAD_PHONE}, 10) AND ica.campaign_id = CONVERT(vlt.campaign_id USING latin1)
         LEFT JOIN (
           SELECT DISTINCT RIGHT(phone_number, 10) AS phone, campaign_id FROM cmx_dialer.dialer_call_log
           WHERE call_started_at BETWEEN ? AND ? AND disposition <> 'BUSY'

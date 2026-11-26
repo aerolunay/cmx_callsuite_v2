@@ -11,8 +11,10 @@ leadRoutes.js's /leads/cleanup/preview + /confirm, and its comment for
 the full rules) and, per explicit request, an automatic hourly run in
 case nobody clicks the button — see startHourlyCleanup below.
 
-Removes leads whose phone_number is on asterisk.vicidial_dnc or was
-disposed SCREENING_COMPLETED in either call log. Every deleted row is
+Removes leads whose phone_number is on asterisk.vicidial_dnc (any
+campaign) or was disposed SCREENING_COMPLETED on a call logged to the
+lead's OWN campaign — per explicit request, a number screened on another
+campaign is not removed (see leadEligibility.js, CAMPAIGN SCOPE). Every deleted row is
 logged to cmx_dialer.deleted_leads_log first; deleted_by_app_user_id is
 NULL for the automatic run.
 ==================================================
@@ -43,12 +45,13 @@ async function findLeadsToClean(campaignId) {
       JOIN asterisk.vicidial_lists vlt ON vlt.list_id = vl.list_id
       LEFT JOIN asterisk.vicidial_dnc dnc ON dnc.phone_number = vl.phone_number
       LEFT JOIN (
-        SELECT DISTINCT RIGHT(phone_number, 10) AS phone_number
+        SELECT DISTINCT RIGHT(phone_number, 10) AS phone_number, campaign_id
         FROM cmx_dialer.dialer_call_log WHERE disposition = 'SCREENING_COMPLETED'
         UNION
-        SELECT DISTINCT RIGHT(caller_id_number, 10) AS phone_number
+        SELECT DISTINCT RIGHT(caller_id_number, 10) AS phone_number, campaign_id
         FROM cmx_dialer.inbound_call_log WHERE disposition = 'SCREENING_COMPLETED'
       ) screened ON screened.phone_number = vl.phone_number
+               AND screened.campaign_id = CONVERT(vlt.campaign_id USING latin1)
       WHERE (dnc.phone_number IS NOT NULL OR screened.phone_number IS NOT NULL)${campaignFilter}
     `,
     params
