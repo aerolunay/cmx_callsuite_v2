@@ -7,6 +7,7 @@ import AdminPage from "./pages/AdminPage";
 import LiveStatusDashboard from "./pages/LiveStatusDashboard";
 import ReportsPage from "./pages/ReportsPage";
 import SnapshotPage from "./pages/SnapshotPage";
+import MobileSnapshotPage from "./pages/MobileSnapshotPage";
 import LeadsCallingDashboardPage from "./pages/LeadsCallingDashboardPage";
 import RecordingsPage from "./pages/RecordingsPage";
 import VoicemailsPage from "./pages/VoicemailsPage";
@@ -79,6 +80,14 @@ export default function App() {
         element={
           <ProtectedRoute>
             <SnapshotPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/m/snapshot"
+        element={
+          <ProtectedRoute>
+            <MobileSnapshotPage />
           </ProtectedRoute>
         }
       />

@@ -3,10 +3,18 @@ import { Link, Navigate } from "react-router-dom";
 import Header from "../components/Header";
 import HorizontalBarChart from "../components/HorizontalBarChart";
 import LoadingSpinner from "../components/LoadingSpinner";
-import { api } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { formatDurationHMS } from "../utils/format";
-import { dispositionLabel, inboundDispositionLabel } from "../constants/dispositions";
+import {
+  fmtAverage,
+  fmtCount,
+  fmtHours,
+  fmtPct,
+  fmtSeconds,
+  inboundDispositionLabel,
+  nowEtLabel,
+  outboundLabel,
+  useSnapshotData,
+} from "../utils/snapshot";
 
 /*
 ==================================================
@@ -15,56 +23,10 @@ Reports -> Snapshot — per explicit request
 One screenshot-ready page (to send on WhatsApp) for any number of
 campaigns. Every campaign gets its own block — numbers and charts are
 never combined across campaigns. Date range defaults to today (Eastern).
-All numbers come from GET /api/admin/reports/snapshot — see
-statsService.getCampaignSnapshot for the definitions.
+Data, filters and formatting are shared with the phone version
+(MobileSnapshotPage.jsx, /m/snapshot) through utils/snapshot.js.
 ==================================================
 */
-
-const REPORTS_ROLES = ["supervisor", "account_manager", "wfm", "admin"];
-const SELECTION_STORAGE_KEY = "reportsSnapshotCampaigns";
-const HIDE_EMPTY_STORAGE_KEY = "reportsSnapshotHideEmpty";
-
-function todayNY() {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(new Date());
-}
-
-const fmtPct = (v) => (v === null || v === undefined ? "—" : `${v.toFixed(1)}%`);
-const fmtCount = (v) => (v === null || v === undefined ? "—" : v.toLocaleString());
-const fmtHours = (v) => (v === null || v === undefined ? "—" : v.toFixed(2));
-const fmtSeconds = (v) => (v === null || v === undefined ? "—" : formatDurationHMS(v));
-const fmtAverage = (v) => (v === null || v === undefined ? "—" : v.toFixed(1));
-
-// Auto-detected outcomes that aren't in the agent-facing disposition lists.
-const SYSTEM_OUTBOUND_LABELS = {
-  MACHINE: "Answering Machine (auto-detected)",
-  BUSY: "Busy (auto-detected)",
-  NO_ANSWER: "No Answer",
-  VOICEMAIL_STANDARD: "Voicemail (Standard)",
-  CX_HUNG_UP: "Customer Hung Up",
-};
-const outboundLabel = (code) => SYSTEM_OUTBOUND_LABELS[code] || dispositionLabel(code);
-
-function readStorage(key, fallback) {
-  try {
-    const raw = window.localStorage.getItem(key);
-    return raw === null ? fallback : JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
-function writeStorage(key, value) {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // storage unavailable — the choice just isn't remembered
-  }
-}
-
-function formatDateLabel(startDate, endDate) {
-  const fmt = (d) =>
-    new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-  return startDate === endDate ? fmt(startDate) : `${fmt(startDate)} – ${fmt(endDate)}`;
-}
 
 function Stat({ label, value, title }) {
   return (
@@ -228,37 +190,9 @@ function CampaignSnapshot({ c, dateLabel }) {
 
 export default function SnapshotPage() {
   const { agent } = useAuth();
-  const hasAccess = REPORTS_ROLES.includes(agent?.accessLevel);
-  const isUnrestricted = agent?.accessLevel === "admin" || agent?.accessLevel === "wfm";
-
-  const [campaigns, setCampaigns] = useState([]);
-  const [selectedIds, setSelectedIds] = useState([]);
+  const d = useSnapshotData(agent);
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerRef = useRef(null);
-  const [startDate, setStartDate] = useState(todayNY());
-  const [endDate, setEndDate] = useState(todayNY());
-  const [hideEmpty, setHideEmpty] = useState(() => readStorage(HIDE_EMPTY_STORAGE_KEY, true));
-
-  const [snapshot, setSnapshot] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const requestIdRef = useRef(0);
-
-  // Campaign list — remembers the last selection on this browser; first
-  // visit (or nothing remembered still valid) selects every campaign.
-  useEffect(() => {
-    if (!hasAccess) return;
-    const load = isUnrestricted ? api.getCampaigns() : api.getMyCampaigns();
-    load
-      .then((data) => {
-        const list = data.campaigns || [];
-        setCampaigns(list);
-        const valid = new Set(list.map((c) => c.campaign_id));
-        const saved = (readStorage(SELECTION_STORAGE_KEY, []) || []).filter((id) => valid.has(id));
-        setSelectedIds(saved.length > 0 ? saved : list.map((c) => c.campaign_id));
-      })
-      .catch((err) => setError(err.message));
-  }, [hasAccess, isUnrestricted]);
 
   useEffect(() => {
     function handleClickOutside(e) {
@@ -268,53 +202,16 @@ export default function SnapshotPage() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  useEffect(() => {
-    if (!hasAccess || !startDate || !endDate) return;
-    if (selectedIds.length === 0) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional: clear the results when nothing is selected.
-      setSnapshot(null);
-      return;
-    }
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    setError("");
-    api
-      .getSnapshotReport(startDate, endDate, selectedIds)
-      .then((data) => {
-        if (requestId === requestIdRef.current) setSnapshot(data.snapshot);
-      })
-      .catch((err) => {
-        if (requestId === requestIdRef.current) setError(err.message);
-      })
-      .finally(() => {
-        if (requestId === requestIdRef.current) setLoading(false);
-      });
-  }, [hasAccess, selectedIds, startDate, endDate]);
+  if (agent && !d.hasAccess) return <Navigate to="/" replace />;
 
-  if (agent && !hasAccess) return <Navigate to="/" replace />;
-
-  function updateSelection(ids) {
-    setSelectedIds(ids);
-    writeStorage(SELECTION_STORAGE_KEY, ids);
-  }
-  function toggleCampaign(id) {
-    updateSelection(selectedIds.includes(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]);
-  }
-  const allSelected = campaigns.length > 0 && selectedIds.length === campaigns.length;
   const pickerLabel =
-    campaigns.length === 0
+    d.campaigns.length === 0
       ? "No campaigns"
-      : allSelected
-        ? `All Campaigns (${campaigns.length})`
-        : selectedIds.length === 0
+      : d.allSelected
+        ? `All Campaigns (${d.campaigns.length})`
+        : d.selectedIds.length === 0
           ? "No campaigns selected"
-          : `${selectedIds.length} of ${campaigns.length} campaigns`;
-
-  const dateLabel = formatDateLabel(startDate, endDate);
-  const shown = (snapshot?.campaigns || []).filter(
-    (c) => !hideEmpty || c.totals.totalCalls > 0 || c.totals.inboundOffered > 0 || c.totals.outboundDials > 0
-  );
-  const hiddenCount = (snapshot?.campaigns.length || 0) - shown.length;
+          : `${d.selectedIds.length} of ${d.campaigns.length} campaigns`;
 
   return (
     <>
@@ -327,16 +224,19 @@ export default function SnapshotPage() {
             </Link>{" "}
             › Snapshot
           </h2>
+          <Link to="/m/snapshot" className="reports-snapshot-link">
+            Mobile view
+          </Link>
         </div>
 
         <div className="card" style={{ marginBottom: 20, display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div>
             <label className="comments-label">Start Date</label>
-            <input type="date" value={startDate} max={endDate} onChange={(e) => setStartDate(e.target.value)} />
+            <input type="date" value={d.startDate} max={d.endDate} onChange={(e) => d.setStartDate(e.target.value)} />
           </div>
           <div>
             <label className="comments-label">End Date</label>
-            <input type="date" value={endDate} min={startDate} onChange={(e) => setEndDate(e.target.value)} />
+            <input type="date" value={d.endDate} min={d.startDate} onChange={(e) => d.setEndDate(e.target.value)} />
           </div>
           <div className="leads-dashboard-campaign-picker" ref={pickerRef}>
             <label className="comments-label">Campaigns</label>
@@ -346,17 +246,13 @@ export default function SnapshotPage() {
             {pickerOpen && (
               <div className="leads-dashboard-campaign-picker-panel">
                 <label>
-                  <input
-                    type="checkbox"
-                    checked={allSelected}
-                    onChange={() => updateSelection(allSelected ? [] : campaigns.map((c) => c.campaign_id))}
-                  />
+                  <input type="checkbox" checked={d.allSelected} onChange={d.selectAll} />
                   <strong>Select All Campaigns</strong>
                 </label>
                 <hr />
-                {campaigns.map((c) => (
+                {d.campaigns.map((c) => (
                   <label key={c.campaign_id}>
-                    <input type="checkbox" checked={selectedIds.includes(c.campaign_id)} onChange={() => toggleCampaign(c.campaign_id)} />
+                    <input type="checkbox" checked={d.selectedIds.includes(c.campaign_id)} onChange={() => d.toggleCampaign(c.campaign_id)} />
                     {c.campaign_name} ({c.campaign_id})
                   </label>
                 ))}
@@ -364,32 +260,24 @@ export default function SnapshotPage() {
             )}
           </div>
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, paddingBottom: 8 }}>
-            <input
-              type="checkbox"
-              checked={hideEmpty}
-              onChange={(e) => {
-                setHideEmpty(e.target.checked);
-                writeStorage(HIDE_EMPTY_STORAGE_KEY, e.target.checked);
-              }}
-            />
+            <input type="checkbox" checked={d.hideEmpty} onChange={(e) => d.setHideEmpty(e.target.checked)} />
             Hide campaigns with no calls
           </label>
         </div>
 
-        {error && <div className="error">{error}</div>}
-        {selectedIds.length === 0 && campaigns.length > 0 && <p>Select one or more campaigns.</p>}
-        {loading && <LoadingSpinner label="Loading snapshot…" />}
+        {d.error && <div className="error">{d.error}</div>}
+        {d.selectedIds.length === 0 && d.campaigns.length > 0 && <p>Select one or more campaigns.</p>}
+        {d.loading && <LoadingSpinner label="Loading snapshot…" />}
 
-        {!loading && snapshot && (
+        {!d.loading && d.snapshot && (
           <>
             <p className="snapshot-subtitle">
-              Snapshot for <strong>{dateLabel}</strong> · {shown.length} campaign{shown.length === 1 ? "" : "s"}
-              {hiddenCount > 0 && ` (${hiddenCount} with no calls hidden)`} · as of{" "}
-              {new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" })} ET
+              Snapshot for <strong>{d.dateLabel}</strong> · {d.shown.length} campaign{d.shown.length === 1 ? "" : "s"}
+              {d.hiddenCount > 0 && ` (${d.hiddenCount} with no calls hidden)`} · as of {nowEtLabel(d.loadedAt)}
             </p>
-            {shown.length === 0 && <p>No calls in this range for the selected campaigns.</p>}
-            {shown.map((c) => (
-              <CampaignSnapshot key={c.campaignId ?? "unassigned"} c={c} dateLabel={dateLabel} />
+            {d.shown.length === 0 && <p>No calls in this range for the selected campaigns.</p>}
+            {d.shown.map((c) => (
+              <CampaignSnapshot key={c.campaignId ?? "unassigned"} c={c} dateLabel={d.dateLabel} />
             ))}
           </>
         )}
