@@ -210,16 +210,41 @@ async function discardNeverConnectedCall(call) {
 
   activeCalls.delete(call.callId);
 
-  if (getRawActiveCallForAgent(call.appUserId)) return; // never flip an agent who's on another live call back to READY
-
   try {
-    await agentStatusService.setStatus(call.appUserId, call.returnStatus || "READY", {
-      relatedCallDirection: "outbound",
-      relatedCampaignId: call.campaignId,
-    });
+    await restoreStatusAfterDroppedCall(call);
   } catch (err) {
     console.error("[dialerService] Failed to return agent to READY after a call that never connected:", err.message);
   }
+}
+
+// Where an agent goes after a call attempt is dropped without them taking
+// part (never connected, or auto-resolved as no answer / busy / machine).
+// The dropped call must already be out of activeCalls.
+//
+// REAL BUG FIX, confirmed live 2026-11-28 — this used to check for another
+// LIVE call only, so an earlier call that had ended and was still waiting
+// for its disposition was ignored: a second attempt failing (a duplicate
+// Dialer tab auto-dialing) flipped the agent to READY over it. READY hides
+// the disposition form, and the pending call blocks every new dial, so the
+// agent sat "Avail" with nothing dialing until the backend was restarted.
+async function restoreStatusAfterDroppedCall(call, { relatedCallId } = {}) {
+  if (getRawActiveCallForAgent(call.appUserId)) return; // on another live call — leave them alone
+
+  const pending = getCallAwaitingDisposition(call.appUserId);
+  if (pending) {
+    await agentStatusService.setStatus(call.appUserId, "AFTER_CALL_WORK", {
+      relatedCallDirection: "outbound",
+      relatedCampaignId: pending.campaignId,
+      relatedCallId: pending.callId,
+    });
+    return;
+  }
+
+  await agentStatusService.setStatus(call.appUserId, call.returnStatus || "READY", {
+    relatedCallDirection: "outbound",
+    relatedCampaignId: call.campaignId,
+    ...(relatedCallId ? { relatedCallId } : {}),
+  });
 }
 
 /*
@@ -1346,16 +1371,12 @@ async function handleAutomaticDialOutcome(room, outcomeType) {
   releaseRoomSuffix(call.roomSuffix);
 
   // Deliberately READY, not AFTER_CALL_WORK — this is what keeps the
-  // frontend's disposition form (gated on agentStatus ===
-  // "AFTER_CALL_WORK") from ever appearing for a call the agent never
-  // actually took part in. Skipped if the agent is somehow on another
-  // live call — same reasoning as discardNeverConnectedCall.
+  // frontend's disposition form from ever appearing for a call the agent
+  // never actually took part in. Skipped if the agent is somehow on
+  // another live call, and back to AFTER_CALL_WORK if an earlier call
+  // still needs its disposition — see restoreStatusAfterDroppedCall.
   try {
-    if (!getRawActiveCallForAgent(call.appUserId)) await agentStatusService.setStatus(call.appUserId, call.returnStatus || "READY", {
-      relatedCallDirection: "outbound",
-      relatedCampaignId: call.campaignId,
-      relatedCallId: call.callId,
-    });
+    await restoreStatusAfterDroppedCall(call, { relatedCallId: call.callId });
   } catch (err) {
     console.error("[dialerService] Failed to return agent to READY after automatic dial outcome:", err.message);
   }

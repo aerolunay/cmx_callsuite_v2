@@ -530,7 +530,15 @@ export default function DialerPage() {
         }
         if (!call || (serverStatus !== "READY" && serverStatus !== "MANUAL_CALLBACK")) return;
         const current = await api.getCurrentCall();
-        if (current.call && current.call.callId === call.callId) return;
+        if (current.call && current.call.callId === call.callId) {
+          // Same call — but if it ended while this page missed the
+          // message, take the server's status so the disposition form
+          // shows (an ended call blocks dialing until it's dispositioned).
+          if (current.call.status !== call.status) {
+            setCall((prev) => (prev && prev.callId === current.call.callId ? { ...prev, status: current.call.status } : prev));
+          }
+          return;
+        }
         const staleCallId = call.callId;
         setCall((prev) => (prev && prev.callId === staleCallId ? null : prev));
         setLead(null);
@@ -1906,7 +1914,12 @@ export default function DialerPage() {
               </div>
             )}
 
-            {agentStatus?.status === "AFTER_CALL_WORK" && call && lead && (
+            {/* Also shown for an ended call outside After Call Work — REAL
+                BUG FIX, confirmed live 2026-11-28: the agent was left READY
+                with an ended call still awaiting its disposition. That call
+                blocks every new dial, so gating on ACW alone left no way
+                out short of a backend restart. */}
+            {(agentStatus?.status === "AFTER_CALL_WORK" || call?.status === "ended") && call && lead && (
               <div className="card">
                 <h3>Disposition</h3>
                 <form onSubmit={handleSaveDisposition}>
