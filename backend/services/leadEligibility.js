@@ -314,14 +314,6 @@ const REDIAL_PENDING_SQL = `
         ${RETRYABLE_LEAD_SQL}${NUMBER_BLOCKS_SQL}
         AND ${CALLS_TO_NUMBER_TODAY_SQL} < COALESCE(r.max_attempts_no_answer, ${DEFAULT_MAX_CALLS_PER_NUMBER_PER_DAY})`;
 
-// Start of today (Eastern), for the `?` in REDIAL_PENDING_SQL /
-// CALLS_TO_NUMBER_TODAY_SQL. Required lazily: statsService itself
-// requires this module.
-async function startOfTodayForServerClock() {
-  const { start } = await require("./statsService").getEasternDayBoundsForServerClock();
-  return start;
-}
-
 // Every stored form of a bare 10-digit number in the call logs.
 const phoneForms = (p) => [p, `1${p}`, `+1${p}`];
 const CHUNK = 1000;
@@ -422,31 +414,37 @@ async function findOtherCampaignHistory(phoneNumbers, campaignId) {
   return { dispositions, phones };
 }
 
-// Per explicit request — which of these bare 10-digit numbers are already
-// waiting for a redial ON THIS CAMPAIGN (see REDIAL_PENDING_SQL).
-// Uploading them again would only duplicate a call the dialer is going to
-// make anyway, so the upload leaves them out. A redial pending on another
-// campaign doesn't count.
-async function findRedialPendingPhoneNumbers(phoneNumbers, campaignId) {
-  if (phoneNumbers.length === 0) return new Set();
-  const todayStart = await startOfTodayForServerClock();
-  const result = new Set();
+// Per explicit request — which of these bare 10-digit numbers the dialer
+// is still going to call ON THIS CAMPAIGN: a New lead not dialed yet, or a
+// not-reached one (No Answer / Machine / Busy, or a reopened Callback)
+// still in the redial pool. Uploading them again would only duplicate a
+// call the dialer is going to make anyway, so the upload leaves them out.
+// Today's per-number call limit is deliberately NOT applied: a number
+// that hit it today is redialed tomorrow (startRetryCycle), so it's still
+// active. Numbers active on another campaign don't count.
+// Returns { newPending, redialPending } — a number with both counts as New.
+async function findStillActivePhoneNumbers(phoneNumbers, campaignId) {
+  const newPending = new Set();
+  const redialPending = new Set();
   for (let i = 0; i < phoneNumbers.length; i += CHUNK) {
     const chunk = phoneNumbers.slice(i, i + CHUNK);
     const placeholders = chunk.map(() => "?").join(",");
     const [rows] = await db.execute(
       `
-        SELECT DISTINCT l.phone_number
+        SELECT l.phone_number, MAX(l.status = 'NEW') AS isNew
         FROM asterisk.vicidial_list l
         JOIN asterisk.vicidial_lists vlt ON vlt.list_id = l.list_id
-        LEFT JOIN cmx_dialer.campaign_autodial_rules r ON r.campaign_id = vlt.campaign_id
-        WHERE vlt.campaign_id = ? AND l.phone_number IN (${placeholders}) AND ${REDIAL_PENDING_SQL}
+        WHERE vlt.campaign_id = ? AND l.phone_number IN (${placeholders})
+          AND ${DIALABLE_LEAD_PHONE_SQL}
+          AND (l.status = 'NEW' OR ${RETRYABLE_LEAD_SQL})${NUMBER_BLOCKS_SQL}
+        GROUP BY l.phone_number
       `,
-      [campaignId, ...chunk, todayStart, todayStart]
+      [campaignId, ...chunk]
     );
-    for (const r of rows) result.add(r.phone_number);
+    for (const r of rows) (Number(r.isNew) ? newPending : redialPending).add(r.phone_number);
   }
-  return result;
+  for (const p of newPending) redialPending.delete(p);
+  return { newPending, redialPending };
 }
 
 module.exports = {
@@ -463,5 +461,5 @@ module.exports = {
   REDIAL_PENDING_SQL,
   findClosedOutPhoneNumbers,
   findOtherCampaignHistory,
-  findRedialPendingPhoneNumbers,
+  findStillActivePhoneNumbers,
 };

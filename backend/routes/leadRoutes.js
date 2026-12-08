@@ -9,7 +9,7 @@ const { parse: parseCsvSync } = require("csv-parse/sync");
 const { stringify: stringifyCsvSync } = require("csv-stringify/sync");
 const db = require("../config/db");
 const leadCleanupService = require("../services/leadCleanupService");
-const { findClosedOutPhoneNumbers, findOtherCampaignHistory, findRedialPendingPhoneNumbers } = require("../services/leadEligibility");
+const { findClosedOutPhoneNumbers, findOtherCampaignHistory, findStillActivePhoneNumbers } = require("../services/leadEligibility");
 const leadDialingService = require("../services/leadDialingService");
 const dialerService = require("../services/dialerService");
 
@@ -113,6 +113,28 @@ function normalizeRowKeys(row) {
   return normalized;
 }
 
+// An exceljs cell value as plain text. REAL BUG FIX, confirmed live
+// 2026-11-30: String() on a date cell gave "Tue Apr 01 1969 19:00:00
+// GMT-0500 (Eastern Standard Time)", which overflowed last_name (30) and
+// failed the whole upload. Dates come back as MM-DD-YYYY (exceljs stores
+// them at UTC midnight, so UTC parts are the date as typed); rich text,
+// hyperlinks and formulas give their text/result, not "[object Object]".
+function cellValueToText(value) {
+  if (value === undefined || value === null) return "";
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(value.getUTCMonth() + 1)}-${pad(value.getUTCDate())}-${value.getUTCFullYear()}`;
+  }
+  if (typeof value === "object") {
+    if (Array.isArray(value.richText)) return value.richText.map((part) => part.text || "").join("");
+    if ("result" in value) return cellValueToText(value.result); // formula
+    if ("text" in value) return cellValueToText(value.text); // hyperlink
+    if ("error" in value) return "";
+  }
+  return String(value);
+}
+
 async function parseUploadedRows(file) {
   const buffer = fs.readFileSync(file.path);
   const isCsv = /\.csv$/i.test(file.originalname || "");
@@ -142,8 +164,7 @@ async function parseUploadedRows(file) {
     }
     const rowObj = {};
     headerKeys.forEach((key, i) => {
-      const raw = values[i];
-      rowObj[key] = raw === undefined || raw === null ? "" : String(raw).trim();
+      rowObj[key] = cellValueToText(values[i]).trim();
     });
     rows.push(rowObj);
   });
@@ -194,7 +215,7 @@ router.get("/leads/template", requireAdmin, async (req, res) => {
 /*
 ==================================================
 POST /api/admin/leads/upload
-Body (multipart): file, campaignId, mode ("preview" | "include" | "exclude"),
+Body (multipart): file, campaignId, mode ("preview" | "confirm"),
                   excludeDispositions (optional JSON array of disposition codes)
 ==================================================
 UPDATED — per explicit request, CAMPAIGN SCOPE: every automatic check
@@ -208,28 +229,28 @@ disposed as on other campaigns and on inbound calls
 numbers), the admin ticks the dispositions to exclude, and the confirm
 call sends them back as excludeDispositions.
 
-UPDATED — per explicit request: duplicate handling is no longer
-silent. Every upload now goes through THREE possible modes, driven by
-the frontend prompting the admin after a preview:
+UPDATED 2026-11-30 — per explicit request, ONE upload button replaces
+the old Include/Exclude Duplicates pair. Two modes:
 
-  "preview" — parses the file and reports duplicate counts (both
-              WITHIN the file itself, and against phone numbers that
-              already exist on THIS campaign's lists). Inserts NOTHING
-              — no list_id is even created yet.
-  "include" — the ORIGINAL behavior, unchanged: every row with a
-              phone_number gets inserted, duplicates and all. Kept
-              as an explicit choice, not a hidden default, since
-              sometimes an admin genuinely wants a second copy (e.g.
-              treating a lead as fresh again for a new run).
-  "exclude" — de-duplicates within the file first (keeps the FIRST
-              occurrence of each phone_number), then skips any number
-              that already exists on this campaign's lists, and only
-              inserts what's left.
+  "preview" — parses the file and reports what would be imported and
+              what would be left out, and why. Inserts NOTHING — no
+              list_id is even created yet.
+  "confirm" — inserts what the preview said would be imported.
 
-The frontend calls "preview" once, shows the counts with
-Include/Exclude buttons, then re-submits the SAME file (kept in
-browser memory, no re-selection needed) with whichever mode the admin
-picked — see AdminLeadsSection.jsx.
+What gets left out (each number counted once, first match wins):
+  - repeats within the file (the first occurrence is kept);
+  - DNC (any campaign) and numbers closed out on THIS campaign;
+  - numbers the dialer is still going to call on THIS campaign — a New
+    lead not dialed yet, or a not-reached one still due a redial
+    (findStillActivePhoneNumbers);
+  - numbers whose other-campaign / inbound history carries a disposition
+    the admin ticked (excludeDispositions).
+A number already on this campaign that is none of those (e.g. it has
+used up its redials) IS imported again, as a fresh lead.
+
+The frontend calls "preview" once, shows the counts and the disposition
+checkboxes, then re-submits the SAME file (kept in browser memory, no
+re-selection needed) with "confirm" — see AdminLeadsSection.jsx.
 
 Everything else (list_id generation, transaction, response shape for
 imported/skipped counts) is unchanged from the original behavior.
@@ -253,8 +274,8 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
     if (!file) {
       return res.status(400).json({ success: false, message: "A CSV or XLSX file is required." });
     }
-    if (!["preview", "include", "exclude"].includes(mode)) {
-      return res.status(400).json({ success: false, message: 'mode must be "preview", "include", or "exclude".' });
+    if (!["preview", "confirm"].includes(mode)) {
+      return res.status(400).json({ success: false, message: 'mode must be "preview" or "confirm".' });
     }
 
     const rows = await parseUploadedRows(file);
@@ -290,14 +311,8 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
       });
     }
 
-    // De-dup WITHIN the file itself — keep the first occurrence of
-    // each phone_number, regardless of mode (an "include" upload
-    // still shouldn't insert the SAME file's own internal duplicate
-    // twice under "include" semantics — "include" means "include
-    // numbers that already exist elsewhere," not "double-insert a
-    // number that appears twice in this one file." If a real use case
-    // ever needs literal duplicate rows within one file, that's a
-    // different, more unusual request than what was asked for here.)
+    // Repeats WITHIN the file — the first occurrence of each number is
+    // kept, the rest are left out.
     const seenInFile = new Set();
     const dedupedWithinFile = [];
     let duplicatesWithinFile = 0;
@@ -309,11 +324,11 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
         dedupedWithinFile.push(row);
       }
     }
-
-    // Which of these already exist on THIS campaign's lists — per explicit
-    // request a number on another campaign isn't a duplicate here.
-    const existingPhoneSet = new Set();
     const filePhones = dedupedWithinFile.map((r) => r.phone_number);
+
+    // Which of these are already on THIS campaign's lists — only reported
+    // (as re-imported) for the ones none of the rules below leave out.
+    const existingPhoneSet = new Set();
     for (let i = 0; i < filePhones.length; i += 1000) {
       const chunk = filePhones.slice(i, i + 1000);
       const [existingRows] = await db.execute(
@@ -327,26 +342,28 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
       );
       for (const r of existingRows) existingPhoneSet.add(r.phone_number);
     }
-    const duplicatesAgainstExisting = dedupedWithinFile.filter((r) => existingPhoneSet.has(r.phone_number)).length;
 
-    // Removed automatically, in both modes (counted once per number):
+    // Removed automatically (counted once per number):
     //   - DNC — any campaign;
     //   - closed out ON THIS CAMPAIGN (Not Interested / Call Ended /
     //     Screening Completed / ..., or this campaign's latest call is a
     //     scheduled callback) — re-uploading must never make them callable
     //     again here;
-    //   - already waiting for a redial ON THIS CAMPAIGN — the dialer is
-    //     going to call them anyway.
+    //   - still going to be called ON THIS CAMPAIGN — a New lead not
+    //     dialed yet, or one still due a redial; the dialer is going to
+    //     call them anyway.
     // See leadEligibility.js for the definitions.
     const { dnc: dncPhoneSet, closedOut: closedOutPhoneSet } = await findClosedOutPhoneNumbers(filePhones, campaignId);
     const skippedDnc = dncPhoneSet.size;
     const skippedClosedOut = closedOutPhoneSet.size;
-    const redialPendingPhoneSet = await findRedialPendingPhoneNumbers(
+    const { newPending: newPendingPhoneSet, redialPending: redialPendingPhoneSet } = await findStillActivePhoneNumbers(
       filePhones.filter((p) => !dncPhoneSet.has(p) && !closedOutPhoneSet.has(p)),
       campaignId
     );
+    const skippedPendingNew = newPendingPhoneSet.size;
     const skippedPendingRedial = redialPendingPhoneSet.size;
-    const autoRemoved = (phone) => dncPhoneSet.has(phone) || closedOutPhoneSet.has(phone) || redialPendingPhoneSet.has(phone);
+    const autoRemoved = (phone) =>
+      dncPhoneSet.has(phone) || closedOutPhoneSet.has(phone) || newPendingPhoneSet.has(phone) || redialPendingPhoneSet.has(phone);
 
     // History on OTHER campaigns and inbound calls — only removed for the
     // dispositions the admin ticked (excludeDispositions).
@@ -360,7 +377,9 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
         .map(([phone]) => phone)
     );
     const skippedByDisposition = excludedByChoice.size;
-    const notClosedOut = (r) => !autoRemoved(r.phone_number) && !excludedByChoice.has(r.phone_number);
+
+    const rowsToInsert = dedupedWithinFile.filter((r) => !autoRemoved(r.phone_number) && !excludedByChoice.has(r.phone_number));
+    const reimportedExisting = rowsToInsert.filter((r) => existingPhoneSet.has(r.phone_number)).length;
 
     if (mode === "preview") {
       return res.json({
@@ -371,27 +390,21 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
         skippedInvalidPhone,
         invalidPhoneExamples,
         duplicatesWithinFile,
-        duplicatesAgainstExisting,
         skippedDnc,
         skippedClosedOut,
+        skippedPendingNew,
         skippedPendingRedial,
+        reimportedExisting,
         crossCampaignHistory,
-        wouldImportIfInclude: validRows.filter(notClosedOut).length,
-        wouldImportIfExclude: dedupedWithinFile.filter((r) => notClosedOut(r) && !existingPhoneSet.has(r.phone_number)).length,
+        wouldImport: rowsToInsert.length,
       });
     }
-
-    const rowsToInsert = (
-      mode === "exclude" ? dedupedWithinFile.filter((r) => !existingPhoneSet.has(r.phone_number)) : validRows
-    ).filter(notClosedOut);
 
     if (rowsToInsert.length === 0) {
       return res.status(400).json({
         success: false,
         message:
-          skippedDnc > 0 || skippedClosedOut > 0 || skippedPendingRedial > 0 || skippedByDisposition > 0
-            ? "No rows left to import — every valid row is DNC, a duplicate already on this campaign, a number already waiting for a redial or closed out on this campaign, or excluded by the dispositions you picked."
-            : "No rows left to import — every valid row is a duplicate of one already on this campaign.",
+          "No rows left to import — every valid row is a repeat within the file, DNC, closed out on this campaign, still waiting to be called on this campaign, or excluded by the dispositions you picked.",
       });
     }
 
@@ -411,9 +424,12 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
       // performance difference on a lead list with hundreds/thousands
       // of rows, not just a style choice.
       const valuePlaceholders = rowsToInsert.map(() => "(?, 'NEW', ?, ?, ?, 'N', NOW())").join(", ");
+      // first_name / last_name are VARCHAR(30) — cut longer values to fit
+      // rather than failing the whole upload over one long cell.
+      const nameField = (value) => (value ? String(value).slice(0, 30) : null);
       const insertParams = [];
       for (const row of rowsToInsert) {
-        insertParams.push(listId, row.phone_number, row.first_name || null, row.last_name || null);
+        insertParams.push(listId, row.phone_number, nameField(row.first_name), nameField(row.last_name));
       }
       await connection.execute(
         `
@@ -447,10 +463,11 @@ router.post("/leads/upload", requireAdmin, upload.single("file"), async (req, re
       skippedInvalidPhone,
       skippedDnc,
       skippedClosedOut,
+      skippedPendingNew,
       skippedPendingRedial,
       skippedByDisposition,
-      skippedDuplicateWithinFile: mode === "exclude" ? duplicatesWithinFile : 0,
-      skippedDuplicateExisting: mode === "exclude" ? duplicatesAgainstExisting : 0,
+      skippedDuplicateWithinFile: duplicatesWithinFile,
+      reimportedExisting,
     });
   } catch (error) {
     console.error("POST /api/admin/leads/upload failed:", error);

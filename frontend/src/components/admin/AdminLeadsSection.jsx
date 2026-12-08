@@ -199,10 +199,11 @@ export default function AdminLeadsSection() {
   ==================================================
   Upload flow — NEW two-step preview-then-confirm, per explicit
   request. Step 1 uploads the file with mode="preview" (parses and
-  reports duplicate counts, inserts nothing). Step 2 re-submits the
-  SAME File object (kept in uploadFile state — the browser doesn't
-  need the file re-selected from the picker to send it again) with
-  mode="include" or "exclude", whichever the admin picks.
+  reports what will be imported / left out, inserts nothing). Step 2
+  re-submits the SAME File object (kept in uploadFile state — the
+  browser doesn't need the file re-selected from the picker to send it
+  again) with mode="confirm" — one Import button, per explicit request
+  (the old Include/Exclude Duplicates pair is gone; see leadRoutes.js).
   ==================================================
   */
   async function handleUploadSubmit(e) {
@@ -248,14 +249,14 @@ export default function AdminLeadsSection() {
     }
   }
 
-  async function handleUploadConfirm(mode) {
+  async function handleUploadConfirm() {
     setUploadBusy(true);
     setUploadError("");
     try {
       const formData = new FormData();
       formData.append("campaignId", uploadCampaignId);
       formData.append("file", uploadFile);
-      formData.append("mode", mode);
+      formData.append("mode", "confirm");
       formData.append("excludeDispositions", JSON.stringify(uploadExcludeDispositions));
       const result = await api.uploadLeads(formData);
       setUploadResult(result);
@@ -489,12 +490,13 @@ export default function AdminLeadsSection() {
             Imported {uploadResult.imported} lead{uploadResult.imported === 1 ? "" : "s"}
             {uploadResult.skippedMissingPhone > 0 ? ` (${uploadResult.skippedMissingPhone} row(s) skipped — missing phone number)` : ""}
             {uploadResult.skippedInvalidPhone > 0 ? ` (${uploadResult.skippedInvalidPhone} row(s) skipped — phone number isn't 10 digits)` : ""}
-            {uploadResult.skippedDuplicateWithinFile > 0 ? ` (${uploadResult.skippedDuplicateWithinFile} duplicate row(s) within the file skipped)` : ""}
-            {uploadResult.skippedDuplicateExisting > 0 ? ` (${uploadResult.skippedDuplicateExisting} number(s) already on this campaign skipped)` : ""}
+            {uploadResult.skippedDuplicateWithinFile > 0 ? ` (${uploadResult.skippedDuplicateWithinFile} repeated row(s) within the file skipped)` : ""}
+            {uploadResult.skippedPendingNew > 0 ? ` (${uploadResult.skippedPendingNew} number(s) already waiting as new leads left out)` : ""}
             {uploadResult.skippedDnc > 0 ? ` (${uploadResult.skippedDnc} DNC number(s) removed)` : ""}
             {uploadResult.skippedClosedOut > 0 ? ` (${uploadResult.skippedClosedOut} number(s) already closed out on this campaign removed)` : ""}
             {uploadResult.skippedByDisposition > 0 ? ` (${uploadResult.skippedByDisposition} number(s) excluded by the dispositions you picked)` : ""}
-            {uploadResult.skippedPendingRedial > 0 ? ` (${uploadResult.skippedPendingRedial} number(s) already waiting for a redial left out)` : ""}.
+            {uploadResult.skippedPendingRedial > 0 ? ` (${uploadResult.skippedPendingRedial} number(s) still active for redial left out)` : ""}
+            {uploadResult.reimportedExisting > 0 ? ` (${uploadResult.reimportedExisting} of them were already on this campaign, no longer being dialed)` : ""}.
           </div>
         )}
 
@@ -549,8 +551,9 @@ export default function AdminLeadsSection() {
               </div>
             )}
             <ul style={{ fontSize: 14, marginTop: 4 }}>
-              <li>{uploadPreview.duplicatesWithinFile} duplicate row(s) within this file</li>
-              <li>{uploadPreview.duplicatesAgainstExisting} number(s) already on this campaign</li>
+              {uploadPreview.duplicatesWithinFile > 0 && (
+                <li>{uploadPreview.duplicatesWithinFile} repeated row(s) within this file will be left out (first one kept)</li>
+              )}
               {uploadPreview.skippedDnc > 0 && (
                 <li>{uploadPreview.skippedDnc} number(s) will be removed automatically — DNC (any campaign)</li>
               )}
@@ -560,10 +563,22 @@ export default function AdminLeadsSection() {
                   campaign (Not Interested, Call Ended, Screening Completed, or a scheduled callback)
                 </li>
               )}
+              {uploadPreview.skippedPendingNew > 0 && (
+                <li>
+                  {uploadPreview.skippedPendingNew} number(s) will be left out — already on this campaign as a new lead
+                  not dialed yet
+                </li>
+              )}
               {uploadPreview.skippedPendingRedial > 0 && (
                 <li>
-                  {uploadPreview.skippedPendingRedial} number(s) will be left out — already waiting for a redial on this
+                  {uploadPreview.skippedPendingRedial} number(s) will be left out — still active for redial on this
                   campaign
+                </li>
+              )}
+              {uploadPreview.reimportedExisting > 0 && (
+                <li>
+                  {uploadPreview.reimportedExisting} number(s) already on this campaign but no longer being dialed will be
+                  imported again as new leads
                 </li>
               )}
             </ul>
@@ -592,16 +607,16 @@ export default function AdminLeadsSection() {
               </div>
             )}
             <p style={{ fontSize: 14 }}>
-              <strong>Include duplicates:</strong> imports {uploadPreview.wouldImportIfInclude} lead(s).
-              <br />
-              <strong>Exclude duplicates:</strong> imports {uploadPreview.wouldImportIfExclude} lead(s).
+              <strong>Will import {uploadPreview.wouldImport} lead(s).</strong>
             </p>
             <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
-              <button className="button-secondary" type="button" disabled={uploadBusy} onClick={() => handleUploadConfirm("exclude")}>
-                {uploadBusy ? "Uploading…" : "Exclude Duplicates"}
-              </button>
-              <button className="button-secondary" type="button" disabled={uploadBusy} onClick={() => handleUploadConfirm("include")}>
-                {uploadBusy ? "Uploading…" : "Include Duplicates"}
+              <button
+                className="button-secondary"
+                type="button"
+                disabled={uploadBusy || !uploadPreview.wouldImport}
+                onClick={handleUploadConfirm}
+              >
+                {uploadBusy ? "Uploading…" : `Import ${uploadPreview.wouldImport} Lead${uploadPreview.wouldImport === 1 ? "" : "s"}`}
               </button>
               <button type="button" disabled={uploadBusy} onClick={handleUploadCancel}>
                 Cancel
