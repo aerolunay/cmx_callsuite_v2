@@ -9,6 +9,7 @@ const multer = require("multer");
 const db = require("../config/db");
 const ami = require("../config/ami");
 const campaignDispositionService = require("../services/campaignDispositionService");
+const callerIdRotationService = require("../services/callerIdRotationService");
 
 const execFileAsync = util.promisify(execFile);
 
@@ -608,9 +609,28 @@ async function regenerateCampaignDialplanFile() {
     "; This file is #included INSIDE the [trunkinbound] context in\n" +
     "; extensions.conf — it must never define its own context header.\n\n";
 
+  const routedDids = new Set();
   for (const row of rows) {
     const block = buildCampaignDialplanBlock(row);
-    if (block) content += block + "\n";
+    if (block) {
+      content += block + "\n";
+      routedDids.add(row.did);
+    }
+  }
+
+  // Daily Caller ID rotation — a customer calling back one of a
+  // campaign's rotated Caller IDs is handled exactly like a call to its
+  // main Caller ID: hand off to that number's block (it's in this same
+  // [trunkinbound] context). See callerIdRotationService.js.
+  const callbackRoutes = await callerIdRotationService.getCallbackRoutes(routedDids);
+  if (callbackRoutes.length > 0) {
+    content += ";; ================== ROTATED CALLER IDs (callbacks) ==================\n";
+    for (const r of callbackRoutes) {
+      content +=
+        `exten => ${r.did},1,NoOp(CMX rotated Caller ID of ${r.campaignId} -> same as main Caller ID ${r.targetDid})\n` +
+        `exten => ${r.did},n,Goto(${r.targetDid},1)\n`;
+    }
+    content += "\n";
   }
 
   fs.writeFileSync(CAMPAIGN_DIALPLAN_CONF_PATH, content);
@@ -1263,6 +1283,57 @@ router.put("/:campaignId/dispositions", requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: error.message });
     }
     return res.status(500).json({ success: false, message: "Failed to save campaign dispositions." });
+  }
+});
+
+/*
+==================================================
+GET /api/admin/campaigns/:campaignId/caller-ids
+PUT /api/admin/campaigns/:campaignId/caller-ids   { callerIds: ["6315550100", ...] }
+==================================================
+Daily Caller ID rotation for QuestBlue campaigns (up to 10 numbers) —
+see callerIdRotationService.js. GET returns the pool, today's number,
+the last 14 days and where callbacks to each number go. PUT replaces the
+pool (an empty list turns rotation off) and regenerates the inbound
+dialplan so callbacks to newly added numbers are routed.
+==================================================
+*/
+router.get("/:campaignId/caller-ids", requireAdmin, async (req, res) => {
+  try {
+    const status = await callerIdRotationService.getRotationStatus(req.params.campaignId);
+    return res.json({ success: true, ...status });
+  } catch (error) {
+    console.error(`GET /api/admin/campaigns/${req.params.campaignId}/caller-ids failed:`, error);
+    return res.status(500).json({ success: false, message: "Failed to load Caller ID rotation." });
+  }
+});
+
+router.put("/:campaignId/caller-ids", requireAdmin, async (req, res) => {
+  const { campaignId } = req.params;
+  try {
+    await callerIdRotationService.savePool(campaignId, req.body?.callerIds);
+  } catch (error) {
+    if (error.code === "INVALID_CALLER_ID") {
+      return res.status(400).json({ success: false, message: error.message });
+    }
+    console.error(`PUT /api/admin/campaigns/${campaignId}/caller-ids failed:`, error);
+    return res.status(500).json({ success: false, message: "Failed to save Caller IDs." });
+  }
+
+  let reloadWarning = null;
+  try {
+    await regenerateCampaignDialplanFile();
+  } catch (error) {
+    console.error(`[campaignRoutes] Failed to regenerate dialplan after saving Caller IDs for ${campaignId}:`, error.message);
+    reloadWarning = "Caller IDs were saved, but callback routing for them wasn't updated in Asterisk. Check server logs.";
+  }
+
+  try {
+    const status = await callerIdRotationService.getRotationStatus(campaignId);
+    return res.json({ success: true, reloadWarning, ...status });
+  } catch (error) {
+    console.error(`GET-after-PUT caller-ids for ${campaignId} failed:`, error);
+    return res.json({ success: true, reloadWarning });
   }
 });
 

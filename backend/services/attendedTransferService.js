@@ -1,11 +1,11 @@
 "use strict";
 
 const ami = require("../config/ami");
-const db = require("../config/db");
 const dialerService = require("./dialerService");
 const inboundCallService = require("./inboundCallService");
 const conferenceService = require("./conferenceService");
 const monitoringService = require("./monitoringService");
+const callerIdRotationService = require("./callerIdRotationService");
 
 /*
 ==================================================
@@ -212,12 +212,10 @@ async function startLineTwo(active, target, isExtension, autoDtmf = null) {
   // happening. Only matters for the isExtension=false branch (a real
   // phone number, going out over the external trunk) — internal
   // extensions never touch this trunk at all, but campaignCid is
-  // harmless to pass through regardless.
-  const [campaignRows] = await db.execute(
-    `SELECT campaign_cid FROM asterisk.vicidial_campaigns WHERE campaign_id = ? AND active = 'Y'`,
-    [rawCall.campaignId]
-  );
-  const campaignCid = campaignRows[0]?.campaign_cid;
+  // harmless to pass through regardless. Today's rotated Caller ID for a
+  // QuestBlue campaign with a pool (see callerIdRotationService.js),
+  // otherwise the campaign's campaign_cid.
+  const campaignCid = rawCall.campaignId ? await callerIdRotationService.getOutboundCallerId(rawCall.campaignId) : null;
 
   conferenceService
     .addParticipant(room2, target, isExtension, "Line 2", [], campaignCid)

@@ -321,6 +321,14 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  // Daily Caller ID rotation (QuestBlue campaigns) — see the backend's
+  // callerIdRotationService.js.
+  getCampaignCallerIds: (campaignId) => request(`/admin/campaigns/${encodeURIComponent(campaignId)}/caller-ids`),
+  saveCampaignCallerIds: (campaignId, callerIds) =>
+    request(`/admin/campaigns/${encodeURIComponent(campaignId)}/caller-ids`, {
+      method: "PUT",
+      body: JSON.stringify({ callerIds }),
+    }),
   // Agent-facing read of the same data — used by DialerPage.jsx to
   // resolve the effective disposition list for whatever campaign the
   // active call belongs to.

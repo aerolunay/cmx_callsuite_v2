@@ -13,6 +13,7 @@ const recordingUploadService = require("../services/recordingUploadService");
 const conferenceService = require("../services/conferenceService");
 const attendedTransferService = require("../services/attendedTransferService");
 const campaignDispositionService = require("../services/campaignDispositionService");
+const callerIdRotationService = require("../services/callerIdRotationService");
 const { requireRoles, requireCampaignAccess, getAssignedCampaignIds, UNRESTRICTED_CAMPAIGN_ROLES } = require("../services/accessControlService");
 
 const router = express.Router();
@@ -159,12 +160,12 @@ router.post("/dialer/conference-add", requireAuth, async (req, res) => {
     const excludeChannels = [active.agentChannel, active.customerChannel].filter(Boolean);
 
     // Same fix as attendedTransferService.js's own Line 2 — see that
-    // function's comment for the full story on why this matters.
-    const [campaignRows] = await db.execute(
-      `SELECT campaign_cid FROM asterisk.vicidial_campaigns WHERE campaign_id = ? AND active = 'Y'`,
-      [active.rawCall?.campaignId]
-    );
-    const campaignCid = campaignRows[0]?.campaign_cid;
+    // function's comment for the full story on why this matters. Today's
+    // rotated Caller ID for a QuestBlue campaign with a pool (see
+    // callerIdRotationService.js), otherwise the campaign's campaign_cid.
+    const campaignCid = active.rawCall?.campaignId
+      ? await callerIdRotationService.getOutboundCallerId(active.rawCall.campaignId)
+      : null;
 
     const result = await conferenceService.addParticipant(
       active.room,
@@ -212,12 +213,12 @@ router.post("/dialer/transfer-blind", requireAuth, async (req, res) => {
     const excludeChannels = [active.agentChannel, active.customerChannel].filter(Boolean);
 
     // Same fix as attendedTransferService.js's own Line 2 — see that
-    // function's comment for the full story on why this matters.
-    const [campaignRows] = await db.execute(
-      `SELECT campaign_cid FROM asterisk.vicidial_campaigns WHERE campaign_id = ? AND active = 'Y'`,
-      [active.rawCall?.campaignId]
-    );
-    const campaignCid = campaignRows[0]?.campaign_cid;
+    // function's comment for the full story on why this matters. Today's
+    // rotated Caller ID for a QuestBlue campaign with a pool (see
+    // callerIdRotationService.js), otherwise the campaign's campaign_cid.
+    const campaignCid = active.rawCall?.campaignId
+      ? await callerIdRotationService.getOutboundCallerId(active.rawCall.campaignId)
+      : null;
 
     const result = await conferenceService.addParticipant(
       active.room,
@@ -1082,7 +1083,13 @@ router.post("/dialer/start-call", requireAuth, async (req, res) => {
       return res.status(404).json({ success: false, message: "Campaign not found or inactive." });
     }
 
-    const { campaign_cid: campaignCid, campaign_type: campaignType, outbound_trunk: outboundTrunk } = campaignRows[0];
+    const { campaign_type: campaignType, outbound_trunk: outboundTrunk } = campaignRows[0];
+    // Today's rotated Caller ID for a QuestBlue campaign with a pool (see
+    // callerIdRotationService.js), otherwise the campaign's campaign_cid.
+    const campaignCid = await callerIdRotationService.getOutboundCallerId(campaignId, {
+      campaignCid: campaignRows[0].campaign_cid,
+      outboundTrunk,
+    });
     const { appUserId, username: agentUser, extension: agentExtension } = req.session.agent;
 
     // Per explicit request — AMD must only run on OUTBOUND campaigns

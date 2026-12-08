@@ -356,6 +356,191 @@ function CampaignDispositionsEditor({ campaignId }) {
   );
 }
 
+/*
+==================================================
+CampaignCallerIdRotationEditor — per explicit request
+==================================================
+Daily Caller ID rotation for QuestBlue campaigns: up to 10 numbers;
+each Eastern day the campaign dials out as one, picked at random from
+the ones not used yet this cycle, and once all have been used a new
+cycle starts. Its own load/save, separate from the campaign form — same
+reasoning as CampaignDispositionsEditor above. The rules live in the
+backend's callerIdRotationService.js.
+==================================================
+*/
+function formatPhone(number) {
+  const d = String(number || "");
+  return d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : d;
+}
+
+function CampaignCallerIdRotationEditor({ campaignId }) {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState(null);
+  const [rows, setRows] = useState([]); // editable numbers, digits only
+
+  function applyStatus(data) {
+    setStatus(data);
+    setRows((data.callerIds || []).map((c) => c.callerId));
+  }
+
+  function load() {
+    setLoading(true);
+    setError("");
+    api
+      .getCampaignCallerIds(campaignId)
+      .then(applyStatus)
+      .catch((err) => setError(err.message))
+      .finally(() => setLoading(false));
+  }
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional: same load-on-mount pattern as CampaignDispositionsEditor.
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [campaignId]);
+
+  async function handleSave() {
+    setError("");
+    setSuccess("");
+    setBusy(true);
+    try {
+      const data = await api.saveCampaignCallerIds(
+        campaignId,
+        rows.filter((r) => r.trim() !== "")
+      );
+      applyStatus(data);
+      setSuccess(`Caller IDs saved.${data.reloadWarning ? ` ${data.reloadWarning}` : ""}`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const max = status?.maxCallerIds || 10;
+  const savedById = new Map((status?.callerIds || []).map((c) => [c.callerId, c]));
+  const usedCount = (status?.callerIds || []).filter((c) => c.usedInCycle).length;
+
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Daily Caller ID Rotation</h3>
+      <p style={{ fontSize: 13, color: "#888" }}>
+        Register up to {max} Caller IDs. Each day (Eastern time) this campaign dials out as one of them, picked at random from
+        the ones not used yet in this cycle. Once all have been used, a new cycle starts, never with yesterday's number. Leave
+        the list empty to always use the campaign's own Caller ID.
+      </p>
+
+      {loading ? (
+        <LoadingSpinner />
+      ) : !status ? (
+        error && <div className="error">{error}</div>
+      ) : !status.isQuestBlue ? (
+        <p style={{ fontSize: 14 }}>
+          Only available for campaigns on the QuestBlue trunk. This campaign uses {status.outboundTrunk}, whose Caller ID is
+          set on the carrier's own portal.
+        </p>
+      ) : (
+        <>
+          {error && <div className="error">{error}</div>}
+          {success && <div className="success">{success}</div>}
+
+          <p style={{ fontSize: 14 }}>
+            {status.todayCallerId ? (
+              <>
+                Dialing out today as <strong>{formatPhone(status.todayCallerId)}</strong> · {usedCount} of{" "}
+                {status.callerIds.length} used this cycle
+              </>
+            ) : (
+              <>
+                Rotation off — dialing out as the campaign's Caller ID{" "}
+                <strong>{formatPhone(status.campaignCid) || "(none)"}</strong>.
+              </>
+            )}
+          </p>
+
+          <p style={{ fontSize: 13, color: "#b54708" }}>
+            Every number must be a DID on your QuestBlue account. QuestBlue rejects calls from a Caller ID it doesn't own, and
+            the call fails.
+          </p>
+
+          {rows.map((value, i) => {
+            const saved = savedById.get(value);
+            return (
+              <div key={i} style={{ display: "flex", gap: 8, marginTop: 6, alignItems: "center", flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  placeholder="10-digit number"
+                  value={value}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, "").slice(0, 11);
+                    setRows((prev) => prev.map((r, j) => (j === i ? digits : r)));
+                  }}
+                  style={{ flex: "0 1 160px" }}
+                />
+                <span style={{ fontSize: 12, color: "#667085", flex: "1 1 220px" }}>
+                  {!saved
+                    ? "Not saved yet"
+                    : [
+                        saved.callerId === status.todayCallerId ? "Today" : saved.usedInCycle ? "Used this cycle" : "Not used yet",
+                        saved.callbackCampaignId
+                          ? `callbacks go to ${saved.callbackCampaignId}`
+                          : "⚠ no callback route — calls back to this number won't connect",
+                      ].join(" · ")}
+                </span>
+                <button type="button" className="link" onClick={() => setRows((prev) => prev.filter((_, j) => j !== i))}>
+                  Remove
+                </button>
+              </div>
+            );
+          })}
+
+          <div style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              className="link"
+              disabled={rows.length >= max}
+              onClick={() => setRows((prev) => [...prev, ""])}
+            >
+              + Add Caller ID {rows.length >= max ? `(max ${max})` : ""}
+            </button>
+          </div>
+
+          {!status.mainRouteCampaignId && rows.length > 0 && (
+            <p style={{ fontSize: 13, color: "#b54708", marginTop: 8 }}>
+              The campaign's own Caller ID ({formatPhone(status.campaignCid) || "none"}) has no inbound route, so there's
+              nowhere to send callbacks to these numbers. Give the campaign a DID, or add the numbers as DIDs on a campaign that
+              takes inbound calls.
+            </p>
+          )}
+
+          <div style={{ marginTop: 16 }}>
+            <button type="button" className="button-secondary" onClick={handleSave} disabled={busy}>
+              {busy ? "Saving…" : "Save Caller IDs"}
+            </button>
+          </div>
+
+          {status.history?.length > 0 && (
+            <div style={{ marginTop: 16 }}>
+              <strong style={{ fontSize: 14 }}>Last {status.history.length} days</strong>
+              <ul style={{ fontSize: 13, marginTop: 4 }}>
+                {status.history.map((h) => (
+                  <li key={h.day}>
+                    {h.day}: {formatPhone(h.caller_id)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function AdminCampaignsSection() {
   const [campaigns, setCampaigns] = useState([]);
   const [editingCampaignId, setEditingCampaignId] = useState(null); // null = create mode
@@ -693,7 +878,8 @@ export default function AdminCampaignsSection() {
                 <p style={{ fontSize: 13, color: "#888", marginTop: 4 }}>
                   Only matters for the QuestBlue trunk (Telpeer controls Caller ID on its own portal, per trunk).
                   Leave blank if this campaign has a real DID — QuestBlue uses that automatically. Required if this
-                  campaign has NO DID and uses QuestBlue, or outbound calls will fail instantly.
+                  campaign has NO DID and uses QuestBlue, or outbound calls will fail instantly. If Daily Caller ID
+                  Rotation (below, when editing) has numbers, those are used instead.
                 </p>
 
                 <label className="comments-label">Outbound Trunk</label>
@@ -911,6 +1097,9 @@ export default function AdminCampaignsSection() {
                 whenever the admin switches which campaign they're
                 editing, instead of carrying over stale rows. */}
             {editingCampaignId && <CampaignDispositionsEditor key={editingCampaignId} campaignId={editingCampaignId} />}
+            {editingCampaignId && (
+              <CampaignCallerIdRotationEditor key={`cid-${editingCampaignId}`} campaignId={editingCampaignId} />
+            )}
           </div>
 
           <div className="dialer-side">
