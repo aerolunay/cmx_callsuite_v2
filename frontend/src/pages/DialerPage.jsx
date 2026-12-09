@@ -221,21 +221,6 @@ export default function DialerPage() {
     setAppliedCompact(isCompact);
     if (isCompact) setShowHistoryCompact(false);
   }
-  // NEW — per explicit request: manual-dial callback blocking. When a
-  // manually-dialed number already has a pending (status = 'NEW')
-  // entry in the Abandoned & Voicemail tab, the call is blocked
-  // entirely and this holds enough info to show the explanatory modal
-  // and, once dismissed, switch to that tab with the matching row
-  // highlighted. Never checked for outbound campaign/lead dialing —
-  // only handleManualDial calls checkCallbackPending at all.
-  const [callbackBlockKey, setCallbackBlockKey] = useState(null);
-  // Separate from callbackBlockKey above — controls only the modal's
-  // own visibility. callbackBlockKey needs to stay set AFTER dismissal
-  // too (that's what actually drives AbandonedVoicemailTable's
-  // highlight), so clearing both together on dismiss would mean the
-  // highlight never actually shows.
-  const [showCallbackBlockModal, setShowCallbackBlockModal] = useState(false);
-
   const [error, setError] = useState("");
   // Per explicit request — AMD/Busy/No Answer end the call
   // automatically, with no disposition form at all (the agent never
@@ -1163,24 +1148,9 @@ export default function DialerPage() {
     }
     if (pendingManualDialNumber) return; // popup already open for a previous attempt
 
-    // NEW — per explicit request: block a manual dial outright if this
-    // exact number already has a pending callback logged in Abandoned
-    // & Voicemail, rather than letting the agent place an untracked
-    // second call to the same person. Deliberately fails OPEN (lets
-    // the call through) if this check itself errors — a transient
-    // failure here shouldn't block the agent's actual job.
-    try {
-      const { pending } = await api.checkCallbackPending(phoneNumber);
-      if (pending) {
-        const key =
-          pending.type === "voicemail" ? `voicemail-${pending.voicemailLogId}` : `abandoned-${pending.abandonedCallLogId}`;
-        setCallbackBlockKey(key);
-        setShowCallbackBlockModal(true);
-        return;
-      }
-    } catch (err) {
-      console.error("checkCallbackPending failed:", err.message);
-    }
+    // Per explicit request (2026-12-08) — a manual dial is no longer
+    // blocked when the number has a pending Abandoned & Voicemail entry;
+    // the agent used to be sent to that tab instead of calling.
 
     // Only a single working campaign is unambiguous — with an outbound +
     // blended mix, the agent picks which campaign the call belongs to.
@@ -1196,12 +1166,6 @@ export default function DialerPage() {
     }
 
     setError("No working campaign selected — please select a campaign first.");
-  }
-
-  function handleDismissCallbackBlock() {
-    setShowCallbackBlockModal(false);
-    setCallLogTab("abandonedVoicemail");
-    setShowHistoryCompact(true); // the row it points to must actually be visible in the compact layout too
   }
 
   function handleConfirmManualDialCampaign(campaignId) {
@@ -2086,7 +2050,6 @@ export default function DialerPage() {
                 {callLogTab === "abandonedVoicemail" && showAbandonedVoicemailTab ? (
                   <AbandonedVoicemailTable
                     campaignId={statsCampaignFilter}
-                    highlightKey={callbackBlockKey}
                     onCallback={handleAbandonedVoicemailCallback}
                     refreshKey={callLogVersion}
                     compact={isCompact}
@@ -2141,23 +2104,6 @@ export default function DialerPage() {
         </Modal>
       )}
 
-      {/* NEW — per explicit request: blocks a manual dial outright
-          when this exact number already has a pending callback logged
-          in Abandoned & Voicemail. Dismissing switches to that tab
-          (see handleDismissCallbackBlock) — the row itself gets
-          highlighted there via callbackBlockKey, passed down as
-          AbandonedVoicemailTable's highlightKey prop above. */}
-      {showCallbackBlockModal && (
-        <Modal title="Pending callback found" onClose={handleDismissCallbackBlock} width="min(90vw, 420px)">
-          <p style={{ fontSize: 14, color: "#667085" }}>
-            This number already has a pending callback logged in Abandoned & Voicemail. Please initiate the
-            callback from there instead of placing a new call.
-          </p>
-          <button type="button" className="button-secondary" onClick={handleDismissCallbackBlock}>
-            Go to Abandoned &amp; Voicemail
-          </button>
-        </Modal>
-      )}
     </>
   );
 }

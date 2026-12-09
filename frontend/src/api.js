@@ -99,11 +99,6 @@ export const api = {
   // setVoicemailCallback/setAbandonedCallCallback functions that used
   // to live here (a separate, inline disposition picker with no
   // actual call) are gone — their routes no longer exist either.
-  // NEW — checked before placing a MANUAL dial only (never for
-  // outbound campaign/lead auto-dialing) — see DialerPage.jsx's own
-  // manual-dial handler.
-  checkCallbackPending: (phoneNumber) =>
-    request(`/dialer/check-callback-pending?phoneNumber=${encodeURIComponent(phoneNumber)}`),
   // NEW — outbound trunk management (Admin -> DID/Trunk Setup). Lets
   // an admin add/edit/remove a SIP trunk directly through the app,
   // instead of hand-writing pjsip.conf over SSH.

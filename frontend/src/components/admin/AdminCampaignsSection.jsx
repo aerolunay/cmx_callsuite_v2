@@ -373,7 +373,7 @@ function formatPhone(number) {
   return d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : d;
 }
 
-function CampaignCallerIdRotationEditor({ campaignId }) {
+function CampaignCallerIdRotationEditor({ campaignId, onCountChange }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -384,6 +384,8 @@ function CampaignCallerIdRotationEditor({ campaignId }) {
   function applyStatus(data) {
     setStatus(data);
     setRows((data.callerIds || []).map((c) => c.callerId));
+    // Keeps the campaign form's Caller ID requirement in step with what's saved.
+    onCountChange?.((data.callerIds || []).length);
   }
 
   function load() {
@@ -549,6 +551,9 @@ export default function AdminCampaignsSection() {
   const [campaignName, setCampaignName] = useState("");
   const [did, setDid] = useState("");
   const [callerId, setCallerId] = useState("");
+  // How many Daily Caller ID Rotation numbers the campaign being edited
+  // has — with any, the Caller ID field isn't required (see handleSubmit).
+  const [rotationCallerIdCount, setRotationCallerIdCount] = useState(0);
   const [outboundTrunk, setOutboundTrunk] = useState("CMXCallSuite");
   const [availableTrunks, setAvailableTrunks] = useState([]);
   const [campaignType, setCampaignType] = useState("OUTBOUND");
@@ -610,6 +615,7 @@ export default function AdminCampaignsSection() {
     setCampaignName("");
     setDid("");
     setCallerId("");
+    setRotationCallerIdCount(0);
     setOutboundTrunk("CMXCallSuite");
     setCampaignType("OUTBOUND");
     setBlendedFallbackCampaignId("");
@@ -647,6 +653,7 @@ export default function AdminCampaignsSection() {
     // when it's actually a broken state that gets a real SIP 403 from
     // QuestBlue the moment anyone tries to dial out on it.
     setCallerId(c.campaign_cid && c.campaign_cid !== c.did && c.campaign_cid !== "0000000000" ? c.campaign_cid : "");
+    setRotationCallerIdCount(Number(c.rotation_caller_id_count) || 0);
     setOutboundTrunk(c.outbound_trunk || "CMXCallSuite");
     setCampaignType(c.campaign_type || "OUTBOUND");
     setBlendedFallbackCampaignId(c.blended_fallback_campaign_id || "");
@@ -768,7 +775,9 @@ export default function AdminCampaignsSection() {
     // app surfacing that failure back to whoever set it up. Caught
     // here, at save time, instead of leaving it to be discovered the
     // hard way during a live test call.
-    if (outboundTrunk === "CMXCallSuite" && !did.trim() && !callerId.trim()) {
+    // Per explicit request — not required when the campaign has Daily
+    // Caller ID Rotation numbers: those are what it dials out as.
+    if (outboundTrunk === "CMXCallSuite" && !did.trim() && !callerId.trim() && rotationCallerIdCount === 0) {
       setError(
         "This campaign has no DID and no Caller ID, but uses the QuestBlue trunk — outbound calls WILL fail instantly " +
           "(QuestBlue rejects the fake placeholder Caller ID with a SIP 403). Enter a real, provisioned Caller ID below, " +
@@ -878,8 +887,8 @@ export default function AdminCampaignsSection() {
                 <p style={{ fontSize: 13, color: "#888", marginTop: 4 }}>
                   Only matters for the QuestBlue trunk (Telpeer controls Caller ID on its own portal, per trunk).
                   Leave blank if this campaign has a real DID — QuestBlue uses that automatically. Required if this
-                  campaign has NO DID and uses QuestBlue, or outbound calls will fail instantly. If Daily Caller ID
-                  Rotation (below, when editing) has numbers, those are used instead.
+                  campaign has NO DID and uses QuestBlue, or outbound calls will fail instantly — unless the campaign
+                  has Daily Caller ID Rotation numbers (below, when editing), which are used instead.
                 </p>
 
                 <label className="comments-label">Outbound Trunk</label>
@@ -1098,7 +1107,11 @@ export default function AdminCampaignsSection() {
                 editing, instead of carrying over stale rows. */}
             {editingCampaignId && <CampaignDispositionsEditor key={editingCampaignId} campaignId={editingCampaignId} />}
             {editingCampaignId && (
-              <CampaignCallerIdRotationEditor key={`cid-${editingCampaignId}`} campaignId={editingCampaignId} />
+              <CampaignCallerIdRotationEditor
+                key={`cid-${editingCampaignId}`}
+                campaignId={editingCampaignId}
+                onCountChange={setRotationCallerIdCount}
+              />
             )}
           </div>
 

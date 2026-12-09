@@ -678,7 +678,10 @@ router.get("/", requireAdmin, async (req, res) => {
           s.campaign_type, s.welcome_greeting_filename, s.afterhours_audio_filename,
           s.business_hours_start, s.business_hours_end, s.business_days, s.blended_fallback_campaign_id,
           s.voicemail_business_hours_enabled, s.voicemail_afterhours_enabled, s.voicemail_prompt_audio_filename, s.afterhours_voicemail_prompt_audio_filename,
-          s.voicemail_invalid_option_audio_filename, s.voicemail_wait_seconds, s.outbound_trunk
+          s.voicemail_invalid_option_audio_filename, s.voicemail_wait_seconds, s.outbound_trunk,
+          -- Daily Caller ID rotation numbers — the edit form doesn't
+          -- require a Caller ID when the campaign has some.
+          (SELECT COUNT(*) FROM cmx_dialer.campaign_caller_ids p WHERE p.campaign_id = c.campaign_id) AS rotation_caller_id_count
         FROM asterisk.vicidial_campaigns c
         LEFT JOIN asterisk.vicidial_inbound_dids d ON d.campaign_id = c.campaign_id
         LEFT JOIN cmx_dialer.campaign_settings s ON s.campaign_id = c.campaign_id
