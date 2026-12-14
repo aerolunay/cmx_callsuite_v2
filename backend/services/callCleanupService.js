@@ -32,6 +32,11 @@ Two fixes here:
    an inbound caller who vanished while waiting is logged as abandoned.
    A failed or uncertain Asterisk check never ends anything (see
    ami.channelExists).
+   Second rule: a connected call whose AGENT side is gone while the
+   customer's is still up (and no Line 2 target or Conference/Transfer
+   participant is on it), for 2+ checks over 2+ minutes, has the
+   customer's side hung up — a silent line that never hangs up otherwise
+   stays open on the trunk indefinitely (see agentLeftCustomerOnLine).
 
 2. Reconnect Agent (reconnectAgent, admin-only — adminRoutes.js) — clears
    one agent completely: hangs up anything of theirs still in Asterisk,
@@ -45,6 +50,12 @@ Two fixes here:
 const SWEEP_INTERVAL_MS = 60 * 1000;
 const MIN_CALL_AGE_MS = 2 * 60 * 1000;
 const STRIKES_TO_END = 2;
+// Agent's side gone, customer's still up: how long before the customer is
+// hung up. Long enough to ride out a brief network blip.
+const AGENT_GONE_GRACE_MS = 2 * 60 * 1000;
+
+// Only connected calls have an agent in them to lose.
+const AGENT_GONE_STATUSES = { outbound: "customer_connected", inbound: "agent_connected" };
 
 const OUTBOUND_CHECKED_STATUSES = ["agent_connected", "ringing_customer", "customer_connected"];
 const INBOUND_CHECKED_STATUSES = ["agent_connected", "waiting_for_agent"];
@@ -69,8 +80,37 @@ async function allChannelsGone(channels) {
   }
 }
 
+/*
+REAL BUG FIX, 2026-12-14 (found investigating the same agent): an
+outbound call answered by a silent line that never hangs up stayed open
+on the trunk for ~69 hours. The agent's own phone left after a page
+reload, but the backend only ends a call when the CUSTOMER's side goes —
+and this one never did. Her Dialer kept restoring the call, with no Hang
+Up button (that needs the browser phone to be in the call).
+
+true = the agent's channel is definitely gone while the customer's is
+still up and nobody else is on the call (no Line 2 target, no
+Conference/Transfer participant — a blind transfer deliberately leaves the
+customer with a third party). null = not this case, or couldn't tell.
+*/
+async function agentLeftCustomerOnLine(call, direction) {
+  if (call.status !== AGENT_GONE_STATUSES[direction]) return null;
+  if (!call.agentChannel || !call.customerChannel) return null;
+  try {
+    if (await ami.channelExists(call.agentChannel)) return null;
+    for (const other of [call.lineTwo?.targetChannel, ...(call.extraParticipants || [])].filter(Boolean)) {
+      if (await ami.channelExists(other)) return null;
+    }
+    return (await ami.channelExists(call.customerChannel)) ? true : null;
+  } catch (err) {
+    return null;
+  }
+}
+
 // key -> consecutive "all gone" checks
 const strikes = new Map();
+// key -> { count, firstSeen } for "agent gone, customer still on the line"
+const agentGoneSeen = new Map();
 let sweepRunning = false;
 
 async function sweepStaleCalls() {
@@ -96,8 +136,10 @@ async function sweepStaleCalls() {
       const channels = channelsOf(call);
       if ((await allChannelsGone(channels)) !== true) {
         strikes.delete(key);
+        await checkAgentGone(key, call, direction);
         continue;
       }
+      agentGoneSeen.delete(key);
       const count = (strikes.get(key) || 0) + 1;
       strikes.set(key, count);
       if (count < STRIKES_TO_END) continue;
@@ -116,7 +158,44 @@ async function sweepStaleCalls() {
     }
   } finally {
     for (const key of strikes.keys()) if (!seen.has(key)) strikes.delete(key);
+    for (const key of agentGoneSeen.keys()) if (!seen.has(key)) agentGoneSeen.delete(key);
     sweepRunning = false;
+  }
+}
+
+// The "agent gone, customer still on the line" half of the sweep. Hangs up
+// the customer's side once it's been seen on 2+ checks over at least
+// AGENT_GONE_GRACE_MS; the normal hangup handling then ends the call
+// (agent to After Call Work). endStale* follows as a backstop in case a
+// stale Line 2 marker makes those handlers ignore the hangup.
+async function checkAgentGone(key, call, direction) {
+  if ((await agentLeftCustomerOnLine(call, direction)) !== true) {
+    agentGoneSeen.delete(key);
+    return;
+  }
+  const entry = agentGoneSeen.get(key) || { count: 0, firstSeen: Date.now() };
+  entry.count++;
+  agentGoneSeen.set(key, entry);
+  if (entry.count < STRIKES_TO_END || Date.now() - entry.firstSeen < AGENT_GONE_GRACE_MS) return;
+
+  agentGoneSeen.delete(key);
+  const agent = call.appUserId || call.connectedAppUserId || "none";
+  console.warn(
+    `[callCleanup] Agent ${agent}'s side of ${direction} call ${call.callId} (room ${call.room}) is gone but the customer's (${call.customerChannel}) is still connected — hanging it up.`
+  );
+  try {
+    await ami.hangupChannel(call.customerChannel);
+  } catch (err) {
+    if (!ami.isExpectedAlreadyGoneError(err)) {
+      console.error(`[callCleanup] Failed to hang up ${call.customerChannel}:`, err.message);
+      return;
+    }
+  }
+  try {
+    if (direction === "outbound") await dialerService.endStaleCall(call.callId);
+    else await inboundCallService.endStaleInboundCall(call.room);
+  } catch (err) {
+    console.error(`[callCleanup] Failed to end ${direction} call ${call.callId} after hanging up the customer:`, err.message);
   }
 }
 

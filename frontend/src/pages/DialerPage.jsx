@@ -1594,6 +1594,10 @@ export default function DialerPage() {
             <MiniPhone
               agentStatus={agentStatus?.status}
               hasActiveCall={Boolean(call || inboundCall)}
+              canEndServerCall={Boolean(
+                (call && ["agent_connected", "ringing_customer", "customer_connected"].includes(call.status)) ||
+                  (inboundCall && inboundCall.status === "agent_connected")
+              )}
               campaignId={call?.campaignId || inboundCall?.campaignId || outboundCampaign?.campaign_id}
               canHold={Boolean(
                 (call && call.status === "customer_connected") ||

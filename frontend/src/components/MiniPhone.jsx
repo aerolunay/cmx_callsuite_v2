@@ -367,6 +367,9 @@ function statusDotClass(phone, agentStatus) {
 export function MiniPhone({
   agentStatus,
   hasActiveCall,
+  // The server has a connected/dialing call for this agent that can be
+  // ended (not ringing their phone, not already ended) — see End Call.
+  canEndServerCall,
   campaignId,
   canHold,
   onHold,
@@ -1083,6 +1086,19 @@ export function MiniPhone({
                 title={lineTwoBusy ? "Please wait for the Line 2 action to finish" : undefined}
                 onClick={handleHangUpClick}
                 disabled={lineTwoBusy}
+              />
+            ) : canEndServerCall && isIdle ? (
+              // REAL BUG FIX, 2026-12-14 — the server still has a live
+              // call for this agent but this browser's phone isn't in it
+              // (the page was reloaded mid-call). Hang Up above needs the
+              // browser phone, so the agent had no way out; this ends the
+              // call on the server instead (same onHangUp as Hang Up).
+              <RoundButton
+                variant="end"
+                icon={ICONS.hangup}
+                label="End Call"
+                title="Your phone isn't connected to this call any more — this ends it"
+                onClick={onHangUp}
               />
             ) : (
               <RoundButton
