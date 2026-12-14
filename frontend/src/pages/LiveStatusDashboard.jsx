@@ -107,6 +107,7 @@ export default function LiveStatusDashboard() {
   const [voicemails, setVoicemails] = useState([]);
   const [error, setError] = useState("");
   const [kickingId, setKickingId] = useState(null);
+  const [reconnectingId, setReconnectingId] = useState(null);
   const [priorityUpdatingId, setPriorityUpdatingId] = useState(null);
   const [loading, setLoading] = useState(true);
 
@@ -213,6 +214,39 @@ export default function LiveStatusDashboard() {
       })
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
+  }
+
+  // Admin only — for an agent stuck on a call that no longer exists. Works
+  // in any status, unlike Kick; the agent stays logged in.
+  async function handleReconnectAgent(agentRow) {
+    const confirmed = window.confirm(
+      `Reconnect ${agentRow.fullName}?\n\n` +
+        "This clears every call the system is holding for them and hangs up any call they're actually on. " +
+        'A call waiting for a disposition is saved as "No Disposition". They\'ll be set to Not Ready and ' +
+        "their Dialer will reload — they stay logged in."
+    );
+    if (!confirmed) return;
+
+    setReconnectingId(agentRow.appUserId);
+    setError("");
+    try {
+      const { summary } = await api.reconnectAgent(agentRow.appUserId);
+      const cleared = (summary?.outboundCalls || 0) + (summary?.inboundCalls || 0);
+      window.alert(
+        `${agentRow.fullName} reconnected. ` +
+          (cleared > 0 || summary?.releasedFromRing
+            ? `Cleared ${cleared} call${cleared === 1 ? "" : "s"}` +
+              (summary.loggedNoDisposition?.length ? `, ${summary.loggedNoDisposition.length} saved as No Disposition` : "") +
+              (summary.channelsHungUp?.length ? `, ${summary.channelsHungUp.length} phone line(s) hung up` : "") +
+              "."
+            : "No stuck calls were found — their Dialer was reloaded.")
+      );
+      load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setReconnectingId(null);
+    }
   }
 
   async function handleKickAgent(agentRow) {
@@ -587,6 +621,22 @@ export default function LiveStatusDashboard() {
                                 >
                                   {kickingId === a.appUserId ? "Kicking…" : "Kick"}
                                 </button>
+                              )}
+                              {/* Per explicit request — Admin only (the
+                                  backend enforces it too), any status. */}
+                              {agent?.accessLevel === "admin" && (
+                                <>
+                                  {" "}
+                                  <button
+                                    type="button"
+                                    className="link"
+                                    disabled={reconnectingId === a.appUserId}
+                                    onClick={() => handleReconnectAgent(a)}
+                                    title="Clear stuck calls and reload this agent's Dialer"
+                                  >
+                                    {reconnectingId === a.appUserId ? "Reconnecting…" : "Reconnect"}
+                                  </button>
+                                </>
                               )}
                               {/* Silent Listen — per explicit request, one
                                   action per agent now, no separate Line

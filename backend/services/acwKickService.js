@@ -25,7 +25,7 @@ redialed.
 */
 const KICK_COMMENT = "No disposition saved — an admin logged the agent out of After Call Work.";
 
-async function closePendingCallsForKick(appUserId) {
+async function closePendingCallsForKick(appUserId, comment = KICK_COMMENT) {
   const closed = [];
 
   const outbound = dialerService.getCallAwaitingDisposition(appUserId);
@@ -41,7 +41,7 @@ async function closePendingCallsForKick(appUserId) {
       lastName: outbound.lead?.last_name,
       room: outbound.room,
       disposition: "NO_DISPOSITION",
-      comments: KICK_COMMENT,
+      comments: comment,
       callbackAt: null,
     });
     uploadRecording(outbound.callId, outbound.campaignId, "dialer_call_log");
@@ -60,7 +60,7 @@ async function closePendingCallsForKick(appUserId) {
       `,
       [
         userRows[0]?.vicidial_user || "", inbound.campaignId || null, inbound.callId, inbound.callerIdNumber || null,
-        KICK_COMMENT, inbound.startedAt, inbound.endedAt, inbound.waitSeconds ?? null,
+        comment, inbound.startedAt, inbound.endedAt, inbound.waitSeconds ?? null,
         inbound.xferConfTarget ? "Y" : "N", inbound.xferConfTarget || null,
       ]
     );

@@ -663,6 +663,14 @@ export default function DialerPage() {
       return;
     }
 
+    // Admin "Reconnect" (Live Status Dashboard) — the backend has already
+    // cleared this agent's calls; reload so the page starts fresh from it.
+    if (message.type === "forceReconnect") {
+      window.alert("An administrator reconnected your Dialer to clear a stuck call. You're set to Not Ready.");
+      window.location.reload();
+      return;
+    }
+
     if (message.type === "forceLogout") {
       const reasonText =
         message.reason === "kicked_by_admin"

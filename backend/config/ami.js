@@ -272,6 +272,28 @@ function isExpectedAlreadyGoneError(err) {
   return message.includes("No such channel") || message.includes("No active conferences");
 }
 
+/*
+==================================================
+channelExists — for callCleanupService.js's stale-call self-check
+==================================================
+AMI "Status" for one channel: "Success" while it exists, "Error: No such
+channel" once it's gone (both confirmed on this server). Resolves
+true/false only on those definite answers; anything else (AMI down, a
+timeout, another error) REJECTS, so a caller can never mistake "couldn't
+tell" for "gone" and end a live call.
+==================================================
+*/
+function channelExists(channel) {
+  return sendAction({ action: "Status", channel }).then(
+    () => true,
+    (err) => {
+      const message = (err && (err.message || err.Message)) || String(err);
+      if (message.includes("No such channel")) return false;
+      throw err instanceof Error ? err : new Error(message);
+    }
+  );
+}
+
 connect();
 
 module.exports = {
@@ -286,4 +308,5 @@ module.exports = {
   reloadPjsip,
   reloadDialplan,
   isExpectedAlreadyGoneError,
+  channelExists,
 };

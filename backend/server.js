@@ -15,6 +15,7 @@ require("dotenv").config();
 const db = require("./config/db");
 const ws = require("./config/ws");
 const leadCleanupService = require("./services/leadCleanupService");
+const callCleanupService = require("./services/callCleanupService");
 require("./services/inboundCallService"); // self-registers AMI listeners on require
 require("./services/microsipOutboundService").start(); // Phase 8 — direct MicroSIP outbound detection
 const authRoutes = require("./routes/authRoutes");
@@ -264,6 +265,9 @@ async function startServer() {
       // Per explicit request — removes DNC/Screening Completed leads every
       // hour in case nobody clicks Admin's "Clean Up Leads".
       leadCleanupService.startHourlyCleanup();
+      // Ends calls the backend still tracks after their channels are gone
+      // from Asterisk — see callCleanupService.js.
+      callCleanupService.startStaleCallSweep();
       console.log(`CMX Dialer API running on port ${PORT}`);
       console.log(`Environment: ${process.env.NODE_ENV || "development"}`);
       console.log(`Frontend URL: ${FRONTEND_URL}`);

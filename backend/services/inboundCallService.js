@@ -1193,6 +1193,44 @@ function getInboundCallForAgent(appUserId) {
   return null;
 }
 
+/*
+endStaleInboundCall — REAL BUG FIX, 2026-12-14: an agent's Dialer showed
+an inbound call as connected that no longer existed in Asterisk, and she
+couldn't do anything (every page load restores it from here). Likely
+cause: a Line 2 whose state never cleared — while call.lineTwo is set,
+the ConfbridgeLeave/Hangup handlers above ignore the customer's hangup.
+Ends a call whose channels are ALREADY gone through the normal
+endInboundCall path (connected -> AFTER_CALL_WORK with the intake form;
+still waiting -> logged as abandoned). The caller confirms the channels
+are gone first — see callCleanupService.js.
+*/
+async function endStaleInboundCall(room) {
+  const call = inboundCalls.get(room);
+  if (!call || call.status === "ended") return false;
+  if (call.lineTwo) {
+    require("./dialerService").releaseRoomSuffixIfUnused(call.lineTwo.roomSuffix);
+    call.lineTwo = null;
+  }
+  call.onHold = false;
+  await endInboundCall(room);
+  return true;
+}
+
+// An agent stuck being rung for an inbound call: release them and put the
+// caller back in the queue for another agent — the same thing the
+// AGENT_RING_TIMEOUT_MS safety net does. For admin Reset Agent.
+async function releasePendingAgent(room) {
+  const call = inboundCalls.get(room);
+  if (!call || call.status !== "ringing_agent" || !call.pendingAppUserId) return false;
+  clearRingTimeout(call);
+  call.status = "waiting_for_agent";
+  call.pendingAppUserId = null;
+  call.pendingAgentExtension = null;
+  broadcastInboundStatus(call);
+  tryConnectReadyAgents();
+  return true;
+}
+
 // Called once the agent actually saves the intake/disposition form —
 // this is the ONLY thing that deletes the call from inboundCalls and
 // releases its room back to the pool, returning the agent to READY (or
@@ -1444,6 +1482,8 @@ module.exports = {
   holdInboundCall,
   unholdInboundCall,
   endInboundCall,
+  endStaleInboundCall,
+  releasePendingAgent,
   getQueueStatus,
   getAllInboundCalls,
   getAbandonedCallsToday,

@@ -1000,6 +1000,59 @@ function getCallAwaitingDisposition(appUserId) {
   return null;
 }
 
+// Every tracked outbound call (raw objects, backend-only) — for
+// callCleanupService.js's stale-call self-check and admin Reset Agent.
+function getAllActiveCalls() {
+  return Array.from(activeCalls.values());
+}
+
+/*
+endStaleCall — REAL BUG FIX, 2026-12-14: an agent was stuck on a call
+that no longer existed in Asterisk (a missed hangup event, or a Line 2
+whose state never cleared — while call.lineTwo is set the Hangup handler
+above deliberately ignores the customer's hangup). Ends a call whose
+channels are ALREADY gone, the way a customer hangup would, minus the
+AMI hangups: a call that reached the customer goes to AFTER_CALL_WORK
+for its disposition; one that never did is discarded (agent back to
+their return status). The caller is responsible for confirming the
+channels are gone — see callCleanupService.js.
+*/
+async function endStaleCall(callId) {
+  const call = activeCalls.get(callId);
+  if (!call || call.status === "ended") return false;
+
+  if (call.lineTwo) {
+    releaseRoomSuffixIfUnused(call.lineTwo.roomSuffix, call);
+    call.lineTwo = null;
+  }
+  call.onHold = false;
+
+  if (call.status === "customer_connected") {
+    await markCallEnded(call);
+  } else {
+    await discardNeverConnectedCall(call);
+  }
+  releaseRoomSuffixIfUnused(call.roomSuffix, call);
+  return true;
+}
+
+// Releases a 9600xxx room number unless another tracked call (outbound,
+// or any call's Line 2 — inbound Line 2 rooms come from this same pool)
+// is using it. A stale call's room may already have been freed and handed
+// to a NEW call; releasing it again would let a third call share that
+// live room.
+function releaseRoomSuffixIfUnused(suffix, exceptCall) {
+  if (!suffix) return;
+  for (const other of activeCalls.values()) {
+    if (other === exceptCall) continue;
+    if (other.roomSuffix === suffix || other.lineTwo?.roomSuffix === suffix) return;
+  }
+  for (const inbound of require("./inboundCallService").getAllInboundCalls()) {
+    if (inbound.lineTwo?.roomSuffix === suffix) return;
+  }
+  releaseRoomSuffix(suffix);
+}
+
 function getRawActiveCallForAgent(appUserId) {
   for (const call of activeCalls.values()) {
     if (call.appUserId === appUserId && call.status !== "ended") {
@@ -1998,6 +2051,9 @@ module.exports = {
   getCallStatus,
   getActiveCallForAgent,
   getRawActiveCallForAgent,
+  getAllActiveCalls,
+  endStaleCall,
+  releaseRoomSuffixIfUnused,
   getCallAwaitingDisposition,
   agentHasTrackedCall,
   getActiveCallPhoneNumbers,

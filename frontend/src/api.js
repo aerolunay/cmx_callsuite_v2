@@ -207,6 +207,10 @@ export const api = {
     request(`/admin/users/${appUserId}`, { method: "DELETE" }),
   kickAgent: (appUserId) =>
     request(`/admin/users/${appUserId}/kick`, { method: "POST" }),
+  // Admin only — clears an agent's stuck calls and reloads their Dialer
+  // (they stay logged in). See the backend's callCleanupService.js.
+  reconnectAgent: (appUserId) =>
+    request(`/admin/users/${appUserId}/reconnect`, { method: "POST" }),
   startListen: (appUserId) =>
     request("/admin/listen/start", { method: "POST", body: JSON.stringify({ appUserId }) }),
   stopListen: () => request("/admin/listen/stop", { method: "POST" }),

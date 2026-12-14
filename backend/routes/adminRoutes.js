@@ -15,6 +15,7 @@ const { buildWelcomeEmail } = require("../services/emailTemplates");
 const { requireRoles, requireCampaignAccess, resolveCampaignScope, resolveCampaignScopeMulti, getAssignedCampaignIds, UNRESTRICTED_CAMPAIGN_ROLES } = require("../services/accessControlService");
 const monitoringService = require("../services/monitoringService");
 const acwKickService = require("../services/acwKickService");
+const callCleanupService = require("../services/callCleanupService");
 
 const router = express.Router();
 
@@ -1668,6 +1669,32 @@ router.post("/users/:appUserId/kick", requireAdmin, async (req, res) => {
   } catch (error) {
     console.error("POST /api/admin/users/:appUserId/kick failed:", error);
     return res.status(500).json({ success: false, message: "Failed to kick this agent." });
+  }
+});
+
+/*
+==================================================
+POST /users/:appUserId/reconnect — Admin only (not WFM)
+==================================================
+Per explicit request, 2026-12-14 — clears an agent stuck on a call that
+no longer exists (their Dialer kept restoring it from the backend's
+memory and they couldn't do anything). Hangs up anything of theirs still
+in Asterisk, ends and logs their calls, sets them Not Ready and reloads
+their Dialer page — they stay logged in. Works in any status, unlike
+Kick. See callCleanupService.js.
+==================================================
+*/
+router.post("/users/:appUserId/reconnect", requireRoles("admin"), async (req, res) => {
+  try {
+    const appUserId = Number(req.params.appUserId);
+    if (!Number.isInteger(appUserId) || appUserId <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid user." });
+    }
+    const summary = await callCleanupService.reconnectAgent(appUserId);
+    return res.json({ success: true, summary });
+  } catch (error) {
+    console.error("POST /api/admin/users/:appUserId/reconnect failed:", error);
+    return res.status(500).json({ success: false, message: "Failed to reconnect this agent." });
   }
 });
 
