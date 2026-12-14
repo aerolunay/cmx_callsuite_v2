@@ -450,6 +450,7 @@ async function findStillActivePhoneNumbers(phoneNumbers, campaignId) {
 module.exports = {
   LEAD_PHONE,
   TERMINAL_LEAD_STATUSES,
+  DIALABLE_LEAD_PHONE_SQL,
   NOT_REACHED_LEAD_STATUSES,
   CLOSED_OUT_DISPOSITIONS,
   INBOUND_CLOSED_OUT_DISPOSITIONS,

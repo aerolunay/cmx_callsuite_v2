@@ -11,6 +11,8 @@ const leadDialingService = require("./leadDialingService");
 const {
   LEAD_PHONE,
   LEAD_ELIGIBILITY_SQL,
+  DIALABLE_LEAD_PHONE_SQL,
+  TERMINAL_LEAD_STATUSES,
   RETRYABLE_LEAD_SQL,
   CALLS_TO_NUMBER_TODAY_SQL,
   DEFAULT_MAX_CALLS_PER_NUMBER_PER_DAY,
@@ -376,6 +378,8 @@ The number-level blocks (reached elsewhere, DNC, closed out) are applied
 by pickFreshLead's LEAD_ELIGIBILITY_SQL, not here — MySQL can't read
 vicidial_list in a subquery of an UPDATE on vicidial_list.
 */
+// PERFORMANCE: STRAIGHT_JOIN from vicidial_lists so only this campaign's
+// leads are checked (and locked) — see pickFreshLead.
 async function startRetryCycle(campaignId, rules) {
   const { start: todayStart } = await getEasternDayBoundsForServerClock();
   const maxCallsPerDay = Number(rules.max_attempts_no_answer) || DEFAULT_MAX_CALLS_PER_NUMBER_PER_DAY;
@@ -385,8 +389,8 @@ async function startRetryCycle(campaignId, rules) {
 
   const [result] = await db.execute(
     `
-      UPDATE vicidial_list l
-      JOIN vicidial_lists vl ON vl.list_id = l.list_id
+      UPDATE vicidial_lists vl
+      STRAIGHT_JOIN vicidial_list l ON l.list_id = vl.list_id
       SET l.called_since_last_reset = 'N'
       WHERE vl.campaign_id = ?
         AND l.called_since_last_reset = 'Y'
@@ -464,36 +468,67 @@ async function pickFreshLead(campaignId) {
   // the native, system-wide DNC list — so a manually-uploaded DNC
   // entry blocks a lead here even if its own status was never
   // otherwise marked DNC.
-  const [listRows] = await db.execute(
-    `
-      SELECT l.lead_id, l.phone_number, l.list_id,
-             l.first_name, l.last_name,
-             l.address1, l.address2, l.address3, l.city, l.state, l.province,
-             l.postal_code, l.country_code, l.gender, l.date_of_birth,
-             l.alt_phone, l.email, l.comments
-      FROM vicidial_list l
-      JOIN vicidial_lists vl ON vl.list_id = l.list_id
-      WHERE vl.campaign_id = ?${LEAD_ELIGIBILITY_SQL}
-      -- Per explicit request: new leads first, then redials longest-waiting
-      -- first, so a number that was just called goes to the bottom.
-      ORDER BY
-        (l.status = 'NEW') DESC,
-        GREATEST(
-          COALESCE((SELECT MAX(dc.call_started_at) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = ${LEAD_PHONE}), '1970-01-01'),
-          COALESCE((SELECT MAX(dc.call_started_at) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = CONCAT('1', ${LEAD_PHONE})), '1970-01-01')
-        ) ASC,
-        l.lead_id ASC
-      LIMIT 1
-    `,
-    [campaignId]
-  );
+  //
+  // REAL PERFORMANCE FIX, measured live 2026-12-14 (dialing took a minute
+  // or more, logins timed out): this query used to run the full
+  // LEAD_ELIGIBILITY_SQL (~200 correlated subqueries) on EVERY fresh lead
+  // before sorting — 3-11s per call, and many agents' next-lead /
+  // has-leads calls stacked up to ~60s while holding the whole DB pool.
+  // Two changes, same result:
+  //   1. STRAIGHT_JOIN from vicidial_lists, so only THIS campaign's leads
+  //      are looked at. MariaDB was scanning every fresh lead of every
+  //      campaign first — an empty campaign took 3.8s, now ~15ms.
+  //   2. Sort the campaign's candidates with only the cheap filters, then
+  //      run the full eligibility check on the first FRESH_LEAD_BATCHES of
+  //      them in order. The first eligible lead among the top N in that
+  //      order is the same lead the old query returned; only if none of
+  //      them qualifies does it look further (last step: everything).
+  for (const batchSize of FRESH_LEAD_BATCHES) {
+    const limitSql = batchSize ? `LIMIT ${Number(batchSize)}` : "";
+    const [listRows] = await db.execute(
+      `
+        SELECT STRAIGHT_JOIN l.lead_id, l.phone_number, l.list_id,
+               l.first_name, l.last_name,
+               l.address1, l.address2, l.address3, l.city, l.state, l.province,
+               l.postal_code, l.country_code, l.gender, l.date_of_birth,
+               l.alt_phone, l.email, l.comments
+        FROM (
+          SELECT STRAIGHT_JOIN l.lead_id,
+                 (l.status = 'NEW') AS is_new,
+                 GREATEST(
+                   COALESCE((SELECT MAX(dc.call_started_at) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = ${LEAD_PHONE}), '1970-01-01'),
+                   COALESCE((SELECT MAX(dc.call_started_at) FROM cmx_dialer.dialer_call_log dc WHERE dc.phone_number = CONCAT('1', ${LEAD_PHONE})), '1970-01-01')
+                 ) AS last_call_at
+          FROM vicidial_lists vl
+          JOIN vicidial_list l ON l.list_id = vl.list_id
+          WHERE vl.campaign_id = ?
+            AND l.called_since_last_reset = 'N'
+            AND l.status NOT IN ${TERMINAL_LEAD_STATUSES}
+            AND ${DIALABLE_LEAD_PHONE_SQL}
+          -- Per explicit request: new leads first, then redials longest-waiting
+          -- first, so a number that was just called goes to the bottom.
+          ORDER BY is_new DESC, last_call_at ASC, l.lead_id ASC
+          ${limitSql}
+        ) cand
+        JOIN vicidial_list l ON l.lead_id = cand.lead_id
+        WHERE 1 = 1${LEAD_ELIGIBILITY_SQL}
+        ORDER BY cand.is_new DESC, cand.last_call_at ASC, l.lead_id ASC
+        LIMIT 1
+      `,
+      [campaignId]
+    );
 
-  if (!listRows.length) {
-    return null;
+    if (listRows.length) {
+      return { ...listRows[0], source: "vicidial_list_fallback" };
+    }
   }
 
-  return { ...listRows[0], source: "vicidial_list_fallback" };
+  return null;
 }
+
+// How many of a campaign's candidates (in dialing order) pickFreshLead
+// fully checks per step; null = all of them.
+const FRESH_LEAD_BATCHES = [25, 300, null];
 
 /*
 ==================================================
